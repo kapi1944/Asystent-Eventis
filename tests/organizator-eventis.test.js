@@ -82,7 +82,7 @@ function utworzAplikowanieOrganizatora(stan, pobierzMagazyn = async () => ({mapp
     mappingKey:(organizacja,id)=>`${organizacja}|${id}`,
     NARZEDZIA_KOLEJKI:{znajdzOperacjeDlaStrony:()=>null},
     zweryfikujKarteSesjiOtwarcia:async()=>{},render(){},inspectPendingAfterReload:async()=>{},
-    przywrocOczekujacyZapis(){},loadRememberedMapping:async()=>{},
+    przywrocOczekujacyZapis(){},loadRememberedMapping:async()=>{},przygotujStroneDoOperacji:async()=>true,
     uruchomAutomatycznaKolejkeJesliGotowa:async()=>{},setTimeout(){},
     tytul:{value:"Bez znaczenia"}
   });

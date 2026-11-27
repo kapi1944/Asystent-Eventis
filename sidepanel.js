@@ -11,21 +11,44 @@
   let trwaZanikanie = false;
   let trwaOdswiezanie = false;
   let identyfikatorOkna = null;
-  const przypisanaKarta = Number(new URL(location.href).searchParams.get("karta")) || null;
+  // Jeden panel na okno: widok podąża za aktywną kartą okna, a akcje trafiają wyłącznie do karty,
+  // której widok jest aktualnie pokazany (sprawdza to również pracownik).
   let kontekst = null;
   let rewizja = 0;
   let port;
+  let ponowienie = null;
+  let opoznieniePonowienia = 250;
   function zglosWidocznosc() {
-    const karta = przypisanaKarta ?? identyfikatorKarty;
-    if (karta !== null) port?.postMessage({identyfikatorKarty:karta,widoczny:document.visibilityState !== "hidden"});
+    if (identyfikatorOkna !== null) port?.postMessage({identyfikatorOkna,widoczny:document.visibilityState !== "hidden"});
   }
-  function uniewaznijKontekst() {
-    rewizja++;
+  function ustawOczekiwanie(oczekuje) {
+    // Chwilowa zmiana karty nie usuwa treści; do czasu nowego widoku panel jest nieaktywny.
+    korzen.inert = oczekuje;
+    korzen.setAttribute("aria-busy",String(oczekuje));
+    korzen.classList.toggle("esync-panel-oczekuje",oczekuje);
+  }
+  function wyczyscWidok(tekst) {
     korzen.replaceChildren();
     ostatniHtml = "";
     identyfikatorKarty = null;
     kontekst = null;
-    komunikat.textContent = "Odczytywanie aktywnej karty Eventis…";
+    ustawOczekiwanie(false);
+    komunikat.textContent = tekst;
+  }
+  function zaplanujPonowienie() {
+    clearTimeout(ponowienie);
+    ponowienie = setTimeout(() => { ponowienie = null; odswiez(); },opoznieniePonowienia);
+    opoznieniePonowienia = Math.min(2000,opoznieniePonowienia * 2);
+  }
+  function uniewaznijKontekst({zachowajFokus = false} = {}) {
+    rewizja++;
+    kontekst = null;
+    // Przy zmianie karty wpisane wartości są już przekazane do karty (input/change), więc fokus nie blokuje
+    // odświeżenia nowego kontekstu. Samo ukrycie/pokazanie panelu zachowuje fokus (dostępność klawiaturą).
+    if (!zachowajFokus && korzen.contains(document.activeElement)) document.activeElement.blur();
+    // inert zdejmuje fokus, więc treść wyłączamy tylko przy rzeczywistej zmianie kontekstu.
+    if (!zachowajFokus) ustawOczekiwanie(true);
+    opoznieniePonowienia = 250;
     odswiez();
   }
   function polaczPanel() {
@@ -38,7 +61,8 @@
     });
     zglosWidocznosc();
   }
-  polaczPanel();
+  (chrome.windows?.getCurrent ? chrome.windows.getCurrent().then(okno => { identyfikatorOkna = okno.id; }) : Promise.resolve())
+    .catch(() => {}).finally(polaczPanel);
 
   function kluczPozycji(element) {
     return element.dataset.kluczKarty || element.querySelector('[data-queue-remove]')?.dataset.queueRemove;
@@ -62,10 +86,20 @@
     const biezacaRewizja = rewizja;
     try {
       if (identyfikatorOkna === null && chrome.windows?.getCurrent) identyfikatorOkna = (await chrome.windows.getCurrent()).id;
-      const widok = await chrome.runtime.sendMessage({type:"PRZEKAZ_DO_PANELU",identyfikatorOkna,identyfikatorKarty:przypisanaKarta,wiadomosc:{type:"POBIERZ_WIDOK_PANELU"}});
+      const widok = await chrome.runtime.sendMessage({type:"PRZEKAZ_DO_PANELU",identyfikatorOkna,identyfikatorKarty,wiadomosc:{type:"POBIERZ_WIDOK_PANELU"}});
       if (biezacaRewizja !== rewizja) return;
       if (trwaAkcja || (korzen.contains(document.activeElement) && document.activeElement.matches("input,textarea,select"))) return;
+      if (widok?.kod === "NIE_EVENTIS") { wyczyscWidok(widok.error); return; }
+      if (widok?.kod === "KARTA_NIEGOTOWA" || widok?.kod === "KONTEKST_ZMIENIONY"
+        || (widok?.ok === false && /Receiving end does not exist|Could not establish connection/i.test(widok.error || ""))) {
+        ustawOczekiwanie(true);
+        komunikat.textContent = "Ładowanie karty Eventis…";
+        zaplanujPonowienie();
+        return;
+      }
       if (!widok?.ok) throw new Error(widok?.error || "Otwórz kartę Eventis.");
+      opoznieniePonowienia = 250;
+      ustawOczekiwanie(false);
       komunikat.textContent = widok.komunikat || "";
       const skala = typeof widok.skala === "number" && Number.isFinite(widok.skala) ? Math.max(60,Math.min(140,widok.skala)) : 100;
       korzen.style.setProperty("--esync-skala",String(skala / 100));
@@ -125,10 +159,12 @@
       });
     } catch (blad) {
       if (biezacaRewizja !== rewizja) return;
-      komunikat.textContent = blad.message;
-      korzen.replaceChildren();
-      ostatniHtml = "";
-      identyfikatorKarty = null;
+      if (/Receiving end does not exist|Could not establish connection|Extension context invalidated/i.test(blad?.message || "")) {
+        // Restart pracownika lub ładowanie karty: zachowujemy widok i ponawiamy łagodnie.
+        ustawOczekiwanie(true);
+        komunikat.textContent = "Ładowanie karty Eventis…";
+        zaplanujPonowienie();
+      } else wyczyscWidok(blad.message);
     } finally {
       trwaOdswiezanie = false;
       if (biezacaRewizja !== rewizja) odswiez();
@@ -150,7 +186,9 @@
         type:"AKCJA_PANELU",wersja,kontekst,indeks:elementy.indexOf(element),zdarzenie:zdarzenie.type,otwarty:element.open,
         wartosci:elementy.map(pole => ({wartosc:pole.value,zaznaczony:pole.checked}))
       }});
+      if (wynik?.kod === "KONTEKST_ZMIENIONY" || wynik?.kod === "KARTA_NIEGOTOWA") { komunikat.textContent = wynik.error; uniewaznijKontekst(); return; }
       if (!wynik?.ok) throw new Error(wynik?.error || "Nie udało się wykonać akcji.");
+      if (biezacaRewizja === rewizja && Number.isInteger(wynik.wersja)) wersja = wynik.wersja;
     } catch (blad) { if (biezacaRewizja === rewizja) komunikat.textContent = blad.message; }
     finally { trwaAkcja = false; if (biezacaRewizja !== rewizja) odswiez(); }
   }
@@ -162,17 +200,20 @@
     }
     if (chrome.sidePanel?.close) {
       try {
-        await chrome.sidePanel.close({tabId:przypisanaKarta ?? identyfikatorKarty});
+        await chrome.sidePanel.close({windowId:identyfikatorOkna});
         return;
       } catch (blad) { console.debug("Zamknięcie panelu bocznego",blad); }
     }
     komunikat.textContent = "Panel pływający aktywny. Możesz zamknąć panel boczny przyciskiem Chrome.";
     window.close();
   });
-  document.addEventListener("visibilitychange",() => { zglosWidocznosc(); uniewaznijKontekst(); });
+  document.addEventListener("visibilitychange",() => { zglosWidocznosc(); uniewaznijKontekst({zachowajFokus:true}); });
   chrome.tabs?.onActivated?.addListener(dane => { if (dane.windowId === identyfikatorOkna) uniewaznijKontekst(); });
-  chrome.tabs?.onUpdated?.addListener((identyfikator,zmiany) => {
-    if ((identyfikator === identyfikatorKarty || identyfikator === przypisanaKarta) && (zmiany.url !== undefined || zmiany.status === "loading")) uniewaznijKontekst();
+  chrome.tabs?.onUpdated?.addListener((identyfikator,zmiany,karta) => {
+    if (karta?.windowId !== undefined && identyfikatorOkna !== null && karta.windowId !== identyfikatorOkna) return;
+    if (identyfikator === identyfikatorKarty && (zmiany.url !== undefined || zmiany.status === "loading")) uniewaznijKontekst();
+    // Po pełnym załadowaniu aktywnej karty ponawiamy odczyt (zamiast zgłaszać błąd połączenia).
+    else if (zmiany.status === "complete" && karta?.active) { opoznieniePonowienia = 250; odswiez(); }
   });
   setInterval(odswiez,2500);
   odswiez();

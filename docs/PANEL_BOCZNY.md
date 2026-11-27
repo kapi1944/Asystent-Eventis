@@ -1,49 +1,40 @@
 # Panel boczny Eventis
 
-## Diagnoza i model
+## Model (od 27.11.2026): jeden panel na okno
 
-Host zaczynał w trybie pływającym i nie odczytywał `eventisTrybPanelu`.
-Zerwanie portu oraz zmiana jego karty oznaczały powrót do panelu pływającego.
-Konfigurację panelu ustawiano ponownie przy każdym przełączeniu i zakończeniu ładowania.
-Widoki nie miały identyfikatora dokumentu, więc sam numer wersji HTML nie chronił przed
-akcją po nawigacji do innego ogłoszenia z podobnym widokiem.
+Panel jest włączony globalnie (`sidePanel.setOptions({path:"sidepanel.html",enabled:true})`) i otwierany
+gestem użytkownika przez `sidePanel.open({windowId})`. Po jednym otwarciu zostaje widoczny przy przechodzeniu
+między `/company`, `/company/listevents`, `/event/edit/:id`, `/event/add` i kolejnymi kartami Eventis.
+Widok zawsze podąża za aktywną kartą okna; akcje trafiają wyłącznie do karty, której widok jest pokazany
+(`identyfikatorKarty` + rewizja kontekstu + wersja widoku sprawdzane w pracowniku i w karcie).
 
-Pozostaje model `open({tabId})`. Stała ścieżka `sidepanel.html?karta=ID` identyfikuje
-instancję karty również po restarcie pracownika. Opcje zmieniają się tylko przy zmianie
-dostępności. Domyślny panel globalny jest wyłączony. Model okna odrzucono: globalne
-otwarcie nie daje wymaganej izolacji samo w sobie, a mieszanie go z opcjami kart tworzy
-odrębne instancje i wymagałoby szerszej przebudowy. Nie wykonywano prototypu modelu okna.
+Sprawdzone w prawdziwym Chromium (Edge 158, Chrome 157) — dlatego porzucono model per karta:
 
-Źródło: [dokumentacja Chrome Side Panel](https://developer.chrome.com/docs/extensions/reference/api/sidePanel?hl=en),
-sekcje „Enable a side panel on a specific site”, „Programmatically open the side panel
-on user interaction” oraz `PanelOptions`.
+- `setOptions({tabId, path, enabled:true})` tworzy osobną, zamkniętą instancję panelu dla karty — nowa karta
+  wymagała kliknięcia (przyczyna problemu z nagrania).
+- `setOptions({tabId, enabled:false})` na obcej karcie **zamyka cały panel okna**; ponowne otwarcie wymaga gestu.
+- Globalny panel bez nadpisań per karta pozostaje otwarty na nowych kartach, po nawigacji i odświeżeniu.
+
+Ograniczenie Chrome: panelu nie da się ukryć na obcej domenie bez jego zamknięcia, ani otworzyć bez gestu
+(`open()` nigdy nie jest wywoływane ze zdarzeń kart, okien ani restartu pracownika). Na obcych domenach panel
+pokazuje więc neutralny komunikat „Asystent Eventis jest nieaktywny na tej stronie” — bez danych i bez akcji
+(pracownik odmawia przekazania z kodem `NIE_EVENTIS`), a ikona rozszerzenia jest wyłączona.
+
+Fallback: gdy natywny panel okna jest zamknięty (albo API niedostępne), na stronach Eventis automatycznie
+pokazuje się panel pływający (`data-tryb-panelu="fallback-plywajacy"`) z przyciskiem przeniesienia do panelu
+bocznego. Nie ma nakładki wymuszającej kliknięcie.
 
 ## Stan i komunikacja
 
-- Preferencja `boczny`/`plywajacy` jest trwała; brak ustawienia oznacza `boczny`.
-- `OPEN`, `CLOSED`, `UNAVAILABLE` to stan sesji, odtwarzany z cyklu panelu i portu.
-- `onOpened` (Chrome 141), `onClosed` (142) i `close` (141) są opcjonalne.
-  Minimalna wersja pozostaje 120; port zapewnia obsługę wcześniejszych wersji.
-- Rozłączenie portu nie zapisuje preferencji ani nie otwiera panelu pływającego.
-- Jeden kontroler obsługuje karty, okna, dostępność, akcję rozszerzenia i powiadomienia.
-  Zlecenia konfiguracji są wykonywane kolejno dla karty, a nieaktualne pomijane.
-- Akcje wymagają zgodnej aktywnej karty, przypisania panelu, identyfikatora dokumentu
-  i wersji widoku. Ukryty dokument odrzuca akcje; spóźniona odpowiedź nie zmienia
-  kontekstu nowego widoku. Rozpoczęte operacje biznesowe pozostają przy swojej karcie.
-- Zmiany DOM i kontekstu wywołują odświeżanie; odpytywanie awaryjne pozostaje co 2500 ms
-  zamiast 800 ms. Skala i pozostałe dane magazynu są zachowane.
-- Istniejący przycisk otwierania pozostaje w nagłówku panelu pływającego lub staje się
-  przyciskiem „◧ Otwórz asystenta” na stronie przy zamkniętym panelu bocznym.
-  Nieudane otwarcie udostępnia lokalny panel awaryjny bez zmiany trwałej preferencji.
+- `OPEN`/`CLOSED` są per okno: `onOpened`/`onClosed` (Chrome 141/142) oraz port `panel-boczny`
+  (`identyfikatorOkna`). Panel jest otwarty, dopóki istnieje jego dokument; `visibilityState=hidden`
+  (zminimalizowane okno) nie zamyka go. Po restarcie pracownika port łączy się ponownie.
+- Brak content scriptu (`Receiving end does not exist`, karta w trakcie ładowania) to kod `KARTA_NIEGOTOWA`:
+  panel zachowuje treść (jako nieaktywną), ponawia z narastającym opóźnieniem 250 ms → 2 s oraz po
+  `tabs.onUpdated(status=complete)` i sygnale `GOTOWY_KONTEKST_PANELU` z content scriptu.
+- Po każdej akcji panel od razu pobiera nową wersję widoku.
 
-## Zachowanie Chrome i ograniczenia
-
-Panel wcześniej otwarty przez użytkownika może pozostać podczas nawigacji i odświeżenia
-Eventis. Chrome ukrywa go na innej karcie i przywraca po powrocie do karty, dla której
-zachował otwarcie. Zmiana domeny na obcą w tej samej karcie wyłącza i zamyka panel;
-powrót może wymagać kliknięcia. Nowa karta oraz ręczne zamknięcie również mogą wymagać
-kliknięcia przycisku strony lub ikony rozszerzenia. Kod nigdy nie wywołuje `open()`
-ze zdarzeń nawigacji, przełączania kart ani restartu pracownika.
+## Testy
 
 Testy MV3 używają tymczasowych profili i lokalnych odpowiedzi stron, bez zapisów
 produkcyjnych. Obejmują gest content scriptu, nawigację, odświeżenie, dwie karty,

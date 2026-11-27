@@ -153,8 +153,8 @@ test("Manifest V3: persistent context, źródło → kolejka → dynamiczny form
     if (wiadomosc.type === "AKCJA_PANELU") await strona.bringToFront();
     const wynik = await pracownik.evaluate(async wiadomosc => {
       const [karta] = await chrome.tabs.query({url:"https://eventis.pl/event/edit/123"});
-      if (wiadomosc.type === "POBIERZ_WIDOK_PANELU") kontrolerPanelu.ustawStan(karta.id,"OPEN");
-      if (wiadomosc.type === "ZAMKNIETO_PANEL_BOCZNY") kontrolerPanelu.ustawStan(karta.id,"CLOSED");
+      if (wiadomosc.type === "POBIERZ_WIDOK_PANELU") kontrolerPanelu.ustawStanOkna(karta.windowId,"OPEN");
+      if (wiadomosc.type === "ZAMKNIETO_PANEL_BOCZNY") kontrolerPanelu.ustawStanOkna(karta.windowId,"CLOSED");
       return {...await chrome.tabs.sendMessage(karta.id,wiadomosc),identyfikatorKarty:karta.id};
     },wiadomosc);
     if (wiadomosc.type === "AKCJA_PANELU") ostatniaAkcja = {wiadomosc,wynik};

@@ -87,8 +87,22 @@
     return {ok:true,html,wersja,kontekst,tryb,skala:skale[tryb],klasy:korzen.className,komunikat:document.querySelector(".esync-toast")?.textContent || "",wartosci:Array.from(korzen.querySelectorAll(SELEKTOR_AKCJI),element => ({wartosc:element.value,zaznaczony:element.checked,otwarty:element.open}))};
   }
 
+  function otworzPanelBoczny() {
+    // Wywołanie w obsłudze gestu użytkownika (klik/klawisz) jest wymagane przez chrome.sidePanel.open.
+    return chrome.runtime.sendMessage({type:"OTWORZ_PANEL_BOCZNY"}).then(odpowiedz => {
+      stan = odpowiedz?.ok ? "OPEN" : "UNAVAILABLE";
+      if (odpowiedz?.ok) preferencja = "boczny";
+      zastosujTryb();
+      if (!odpowiedz?.ok) alert(odpowiedz?.error || "Panel boczny jest niedostępny. Użyj panelu pływającego.");
+    }).catch(blad => { stan = "UNAVAILABLE"; zastosujTryb(); console.warn("Panel boczny",blad); });
+  }
+
   function zastosujTryb() {
-    tryb = stan === "OPEN" || (obslugiwany && stan !== "UNAVAILABLE" && preferencja === "boczny") ? "boczny" : "plywajacy";
+    // Natywny panel okna otwiera się wyłącznie z gestu użytkownika (ograniczenie Chrome), ale po jednym
+    // otwarciu zostaje widoczny na kolejnych kartach. Gdy jest zamknięty, panel pływający pokazuje się
+    // automatycznie jako jawny fallback — bez nakładek wymuszających kliknięcie.
+    tryb = stan === "OPEN" ? "boczny" : "plywajacy";
+    document.querySelector("#esync-wymog-panelu")?.remove();
     const korzen = document.querySelector("#esync-root");
     if (!korzen) return;
     zastosujSkale(korzen);
@@ -101,23 +115,19 @@
       przycisk.textContent = "◧ Otwórz asystenta";
       przycisk.title = "Panel boczny";
       przycisk.setAttribute("aria-label","Panel boczny");
-      przycisk.addEventListener("click",() => {
-        chrome.runtime.sendMessage({type:"OTWORZ_PANEL_BOCZNY"}).then(odpowiedz => {
-          stan = odpowiedz?.ok ? "OPEN" : "UNAVAILABLE";
-          if (odpowiedz?.ok) preferencja = "boczny";
-          zastosujTryb();
-          if (!odpowiedz?.ok) alert(odpowiedz?.error || "Panel boczny jest niedostępny. Użyj panelu pływającego.");
-        }).catch(blad => { stan = "UNAVAILABLE"; zastosujTryb(); console.warn("Panel boczny",blad); });
-      });
+      przycisk.addEventListener("click",otworzPanelBoczny);
       document.body.appendChild(przycisk);
     }
     const przycisk = document.querySelector("#esync-tryb-panelu");
     const rodzic = tryb === "plywajacy" ? korzen.querySelector(".esync-head") : document.body;
     if (rodzic && przycisk.parentElement !== rodzic) rodzic.appendChild(przycisk);
     przycisk.dataset.tryb = tryb;
-    const etykieta = tryb === "boczny" ? "◧ Otwórz asystenta" : "◧";
+    const etykieta = "◧";
     if (przycisk.textContent !== etykieta) przycisk.textContent = etykieta;
+    przycisk.title = "Panel pływający (tryb awaryjny). Kliknij, aby przenieść asystenta do panelu bocznego okna.";
+    przycisk.setAttribute("aria-label","Przenieś asystenta do panelu bocznego");
     przycisk.hidden = !aktywnyKontekst || !obslugiwany || stan === "OPEN";
+    korzen.dataset.trybPanelu = tryb === "plywajacy" ? "fallback-plywajacy" : "boczny";
   }
 
   async function odswiezAktywnosc() {
@@ -132,6 +142,8 @@
   }
   document.addEventListener("visibilitychange",odswiezAktywnosc);
   odswiezAktywnosc();
+  // Sygnał gotowości: panel okna odświeża widok po załadowaniu content scriptu zamiast zgłaszać błąd połączenia.
+  chrome.runtime.sendMessage({type:"GOTOWY_KONTEKST_PANELU"}).catch(() => {});
 
   chrome.runtime.onMessage.addListener((wiadomosc, nadawca, odpowiedz) => {
     if (nadawca.id !== chrome.runtime.id) return;
@@ -160,7 +172,8 @@
       else if (["input","change"].includes(wiadomosc.zdarzenie) && element.matches("input,textarea,select")) element.dispatchEvent(new Event(wiadomosc.zdarzenie,{bubbles:true}));
       else if (wiadomosc.zdarzenie === "toggle" && element.matches("details")) element.open = !!wiadomosc.otwarty;
       else return odpowiedz({ok:false,error:"Nieobsługiwana akcja panelu."});
-      odpowiedz({ok:true});
+      // Wersja widoku po akcji: panel może od razu wykonać kolejną akcję bez przebudowy swojego DOM.
+      odpowiedz({ok:true,wersja:pobierzWidok().wersja});
     }
   });
   chrome.storage.onChanged.addListener((zmiany,obszar) => {

@@ -272,6 +272,7 @@
   const interfejs = {
     STATUSY_REKORDU_ARKUSZA,
     utworzRekordArkusza,
+    czyPoprawnyZakresDat,
     normalizeManualDatePart: normalizujCzescDatyRecznej,
     parseManualRecordLine: parsujLinieRekorduRecznego,
     parseManualPaste: parsujReczneWklejenie,

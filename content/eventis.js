@@ -7,6 +7,7 @@
 
   const VERSION = "0.1.0";
   const PAGE_LOAD_ID = crypto.randomUUID();
+  const PAGE_LOADED_AT = Date.now();
   const MODE = location.pathname.startsWith("/event/edit") ? "edit" : "add";
   const KLUCZ_ZAMKNIECIA_PO_ZAPISIE = "eventisSyncZamknijPoZapisie";
   const KLUCZ_OCZEKUJACEGO_ZAPISU = "eventisSyncPendingSave";
@@ -69,6 +70,7 @@
     tytulSemperNowegoOgloszenia: "",
     sourceLoadedFromMapping: false,
     mappingVerifiedThisSession: false,
+    powiazanieZaufane: null,
     sourceTerms: [],
     reczniePotwierdzoneTerminy: new Set(),
     existingTerms: [],
@@ -93,6 +95,8 @@
     trwaWprowadzanieKolejki: false,
     trwaDodawanieZrodla: false,
     trwaRozpoznawanieNatywne: false,
+    przerwijOperacje: false,
+    blokadaOperacji: null,
     zapisaneTerminyEventis: [],
     weryfikacjaOtwartejKarty: null,
     przypisaneElementyKolejki: [],
@@ -362,6 +366,9 @@
     state.pendingOperation = NARZEDZIA_KOLEJKI.znajdzOperacjeDlaStrony(pendingOperations,org,state.eventisId,state.eventisTitle,state.tabId);
     state.pendingLooksSaved = false;
     render();
+    // Wcześniejsze próby (reload, inna karta, przekierowanie po zapisie) rozliczamy od razu odczytem zapisanych terminów.
+    if (!state.trwaWypelnianieOperacji) await przygotujStroneDoOperacji(false,{cicho:true}).catch(blad => console.warn("Eventis Sync: przygotowanie strony",blad));
+    if (identyfikatorKontekstu !== state.searchRequestId || state.organization !== org) return;
     await inspectPendingAfterReload();
     przywrocOczekujacyZapis();
     if (state.pendingLooksSaved) render();
@@ -508,7 +515,8 @@
     const wspolnaPamiec = await storageGet(MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN);
     const magazynMapowan = MAPOWANIA_WYDARZEN.zapiszMapowanie(wspolnaPamiec[MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN],{
       organization:organizacja,sourceTitle:source.title,normalizedTitle:normalize(source.title),eventId:identyfikatorWydarzenia,
-      eventUrl:location.href,eventTitle:tytulWydarzenia,resolutionSource:"source-manual"
+      eventUrl:location.href,eventTitle:tytulWydarzenia,resolutionSource:"source-manual",
+      sourceUrl:source.url,sourceTrainingId:source.id || null
     });
     if (identyfikatorWyszukiwania !== state.searchRequestId || kontekst !== state.kontekstWydarzenia) return false;
     await storageSet({[MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN]:magazynMapowan});
@@ -999,6 +1007,10 @@
   function obserwujRecznyZapisFormularza() {
     $("#eventForm")?.addEventListener("submit",() => {
       rozpocznijOczekiwanieNaZapis();
+      // Natywny zapis Eventis: oznaczenie w pracowniku przetrwa przekierowanie do /company.
+      const operacja = state.pendingOperation;
+      if (operacja?.status === "WAITING_FOR_SAVE") chrome.runtime.sendMessage({type:"OZNACZ_WYSLANIE_ZAPISU",
+        klucz:kluczStorageOperacji(operacja),identyfikatorOperacji:identyfikatorOperacji(operacja)}).catch(() => {});
     },true);
   }
 
@@ -1566,7 +1578,7 @@
     const ogloszenie = state.eventisId;
     const zrodlo = state.source?.url;
     const czyAktualny = () => state.organization === organizacja && wykryjOrganizatora().organizator === organizacja && getEventisTitle() === tytul
-      && state.eventisId === ogloszenie && state.source?.url === zrodlo && !czyTrwaZapis();
+      && state.eventisId === ogloszenie && state.source?.url === zrodlo && !czyTrwaZapis() && !state.przerwijOperacje;
     for (const [indeks,termin] of doDodania.entries()) {
       state.diagnostykaWypelniania = {zadanie:state.pendingOperation?.operationId || termin.queueItemId || PAGE_LOAD_ID,ogloszenie:state.eventisId,
         etap:"NOWY",zrodlo:{start:termin.start,end:termin.end,city:termin.city,price:termin.price}};
@@ -1726,13 +1738,95 @@
         return {ok:true,operacja:aktualna};
       }
     }
-    const wynik = await chrome.runtime.sendMessage({type:"CLAIM_PENDING_OPERATION",operation:operacja});
+    let wynik = await chrome.runtime.sendMessage({type:"CLAIM_PENDING_OPERATION",operation:operacja});
+    if (!wynik.ok && wynik.code === "OPERATION_NEEDS_RECONCILE") {
+      // Wcześniejsza próba nie trwa: rozliczamy ją odczytem zapisanych terminów i ponawiamy raz.
+      if (await przygotujStroneDoOperacji(operacja.queueItemIds.length > 0,{queueItemIds:operacja.queueItemIds,pominSprawdzenieZapisu:true}))
+        wynik = await chrome.runtime.sendMessage({type:"CLAIM_PENDING_OPERATION",operation:operacja});
+    }
     if (!wynik.ok) {
-      state.pendingOperation=wynik.operacja?.tabId === state.tabId ? wynik.operacja : null;
+      if (wynik.code === "OPERATION_ACTIVE_ELSEWHERE") ustawBlokadeOperacji(wynik);
+      state.pendingOperation=wynik.operacja?.tabId === state.tabId && wynik.operacja?.createdPageLoadId === PAGE_LOAD_ID ? wynik.operacja : null;
       return wynik;
     }
+    state.blokadaOperacji=null;
+    state.przerwijOperacje=false;
     state.pendingOperation=wynik.operacja;
     return wynik;
+  }
+
+  function komunikatOdmowyOperacji(wykonanie) {
+    return wykonanie?.komunikat
+      ? `${wykonanie.komunikat} Możesz poczekać lub użyć „Anuluj tamtą próbę i sprawdź”.`
+      : "Nie udało się rozpocząć operacji importu. Odśwież kartę i spróbuj ponownie.";
+  }
+
+  function ustawBlokadeOperacji(wynik) {
+    state.blokadaOperacji = {klucz:wynik.klucz || kluczStorageOperacji(wynik.operacja),operationId:identyfikatorOperacji(wynik.operacja),
+      komunikat:wynik.komunikat || "Dla tego ogłoszenia trwa inna operacja.",powod:wynik.powod || ""};
+  }
+
+  function terminZapisanyZgodnie(termin, zapisane) {
+    return zapisane.some(wpis => existingKey(wpis) === existingKey(termin)
+      && (wpis.price == null || termin.price == null || termin.price === "" || Number(wpis.price) === oczekiwanaCenaNetto(termin)));
+  }
+
+  /**
+   * Rozlicza wcześniejszą próbę na podstawie terminów faktycznie zapisanych w Eventis (wiersze z zapisanym ID).
+   * Zapisane i zgodne → DONE; brakujące → PENDING (można bezpiecznie ponowić tylko brakujące). Nigdy nie oznacza DONE bez odczytu.
+   */
+  async function rozliczOperacjeOdczytemZapisu(klucz, operacja, powod) {
+    const zapisane = getExistingTerms().filter(termin => rozpoznajStanWiersza(termin.row) === "EXISTING_SAVED_TERM");
+    const oczekiwane = terminyOperacji(operacja);
+    const terminyZapisane = oczekiwane.filter(termin => terminZapisanyZgodnie(termin,zapisane));
+    const potwierdzoneQueueIds = (operacja.queueItemIds || []).filter(id => {
+      const element = state.eventisImportQueue.find(wpis => wpis.id === id && wpis.organization === operacja.organization);
+      return element && terminyZapisane.some(termin => NARZEDZIA_KOLEJKI.dopasujElementKolejkiDoTerminow(element,[termin]).length);
+    });
+    const wynik = await chrome.runtime.sendMessage({type:"ROZLICZ_OPERACJE",klucz,operationId:identyfikatorOperacji(operacja),powod,
+      potwierdzoneQueueIds,eventisId:state.eventisId,eventisTitle:getEventisTitle() || state.eventisTitle,
+      terminyZapisane:terminyZapisane.map(termin => ({...przygotujTerminDoKolejki(termin),cityKey:normalize(termin.city)}))});
+    if (!wynik?.ok) throw new Error(wynik?.message || wynik?.error || "Nie udało się rozliczyć poprzedniej próby.");
+    if (identyfikatorOperacji(state.pendingOperation) === identyfikatorOperacji(operacja)) { state.pendingOperation = null; state.pendingLooksSaved = false; }
+    state.zapisaneTerminyEventis = zapisane;
+    await audit("EVENTIS_OPERATION_RECONCILED",{operationId:identyfikatorOperacji(operacja),powod,outcome:wynik.outcome,zapisane:terminyZapisane.length,oczekiwane:oczekiwane.length});
+    return wynik;
+  }
+
+  /**
+   * Przygotowanie strony przed wypełnieniem: rozlicza porzucone/zakończone próby, a blokuje wyłącznie przy
+   * rzeczywiście równoległej modyfikacji. Zwraca true, gdy można bezpiecznie dodać brakujące terminy.
+   */
+  async function przygotujStroneDoOperacji(zKolejki = false, {queueItemIds = [],cicho = false} = {}) {
+    if (MODE !== "edit" || !state.organization || !/^\d+$/.test(String(state.eventisId))) return true;
+    const odpowiedz = await chrome.runtime.sendMessage({type:"SPRAWDZ_OPERACJE_STRONY",organization:state.organization,
+      eventisId:state.eventisId,pageLoadId:PAGE_LOAD_ID,queueItemIds,operationScopeKey:kluczClaimuBiezacegoFormularza()});
+    if (!odpowiedz?.ok) return true;
+    state.blokadaOperacji = null;
+    let rozliczono = 0;
+    for (const wpis of odpowiedz.operacje || []) {
+      const {klucz,operacja,decyzja,powod} = wpis;
+      if (operacja.createdPageLoadId === PAGE_LOAD_ID && czyMoznaKontynuowacOperacje(operacja,zKolejki)) continue;
+      if (decyzja === "BLOKADA") { ustawBlokadeOperacji(wpis); render(); if (!cicho) toast(komunikatOdmowyOperacji(wpis)); return false; }
+      const aktywnosc = NARZEDZIA_OPERACJI.czasAktywnosci(operacja);
+      if (operacja.tabId !== state.tabId && Number.isFinite(aktywnosc) && aktywnosc > PAGE_LOADED_AT) {
+        // Strona została otwarta przed zapisem w innej karcie — jej formularz może nie pokazywać nowych terminów.
+        state.blokadaOperacji = {klucz,operationId:identyfikatorOperacji(operacja),powod:"NIEAKTUALNY_ODCZYT",odswiez:true,
+          komunikat:"To ogłoszenie zmieniano w innej karcie po otwarciu tej strony. Odśwież kartę, aby odczytać zapisane terminy."};
+        render();
+        if (!cicho) toast(state.blokadaOperacji.komunikat);
+        return false;
+      }
+      try { await rozliczOperacjeOdczytemZapisu(klucz,operacja,powod); rozliczono++; }
+      catch (blad) { console.warn("Eventis Sync: rozliczenie poprzedniej próby",blad); if (!cicho) toast(blad.message); return false; }
+    }
+    if (rozliczono) {
+      await odswiezKolejke();
+      compareTerms();
+      render();
+      if (!cicho) toast("Rozliczono poprzednią próbę na podstawie terminów zapisanych w Eventis. Uzupełniane będą tylko brakujące.");
+    }
+    return true;
   }
 
   async function zwolnijNiepotwierdzonyClaim(operacja) {
@@ -1791,11 +1885,8 @@
     }
     const { pendingOperations = {}, eventisImportQueue = [] } = await storageGet(["pendingOperations","eventisImportQueue"]);
     const operacja = NARZEDZIA_KOLEJKI.znajdzOperacjeDlaStrony(pendingOperations,state.organization,state.eventisId,state.eventisTitle,state.tabId);
-    if (operacja?.status === "CLAIMED") {
-      toast("Trwa wypełnianie formularza. Poczekaj na zakończenie.");
-      return false;
-    }
     if (operacja) {
+      if (Number.isInteger(operacja.tabId) && operacja.tabId !== state.tabId) chrome.runtime.sendMessage({type:"RELEASE_PENDING_OPERATION",klucz:kluczStorageOperacji(operacja),identyfikatorOperacji:identyfikatorOperacji(operacja)}).catch(() => {});
       const kolejka = NARZEDZIA_KOLEJKI.rozliczElementyOperacji(eventisImportQueue,operacja,
         NARZEDZIA_KOLEJKI.STATUSY_KOLEJKI_EVENTIS.WYMAGA_UWAGI,"Przerwano oczekiwanie na zapis. Sprawdź terminy w Eventis przed ponowieniem.");
       delete pendingOperations[kluczStorageOperacji(operacja)];
@@ -1820,9 +1911,12 @@
     const { pendingOperations = {} } = await storageGet(["pendingOperations"]);
     const operacja = NARZEDZIA_KOLEJKI.znajdzOperacjeDlaStrony(pendingOperations,state.organization,state.eventisId,state.eventisTitle,state.tabId);
     state.pendingOperation=operacja;
-    if (!operacja || czyMoznaKontynuowacOperacje(operacja,zKolejki)) return true;
+    if (operacja && czyMoznaKontynuowacOperacje(operacja,zKolejki)) return true;
+    // Zamiast trwałej blokady: rozliczenie wcześniejszych prób odczytem zapisu; blokada tylko przy równoległej pracy.
+    if (MODE === "edit") return przygotujStroneDoOperacji(zKolejki);
+    if (!operacja || operacja.createdPageLoadId !== PAGE_LOAD_ID) return true;
     render();
-    toast(czyTrwaZapis() ? "Trwa zapis Eventis. Poczekaj na jego wynik." : "Poprzednia operacja wymaga sprawdzenia. Użyj „Zwolnij blokadę” przy ogłoszeniu lub w Ustawienia → Pamięć rozszerzenia.");
+    toast("Poprzednia próba w tym formularzu wymaga sprawdzenia. Użyj „Anuluj próbę / Odblokuj i sprawdź”.");
     return false;
   }
 
@@ -1880,7 +1974,16 @@
           sessionStorage.removeItem(KLUCZ_ZAMKNIECIA_PO_ZAPISIE);
           await chrome.runtime.sendMessage({type:"CLOSE_TAB"});
         }
-      } else render();
+      } else {
+        render();
+        // Zapis zgłoszony na poprzedniej stronie (przekierowanie/reload): rozstrzygamy odczytem zapisanych terminów.
+        if (nowyStan.saveState === "UNKNOWN" && nowyStan.pendingSave?.pageLoadId !== PAGE_LOAD_ID && MODE === "edit") {
+          state.zapis = {saveState:"IDLE"};
+          sessionStorage.removeItem(KLUCZ_OCZEKUJACEGO_ZAPISU);
+          await przygotujStroneDoOperacji(false).catch(blad => console.warn("Eventis Sync: rozliczenie po zapisie",blad));
+          render();
+        }
+      }
     } finally { trwaRozstrzyganieZapisu = false; }
   }
 
@@ -2268,7 +2371,7 @@
           } finally { state.trwaWypelnianieOperacji=false; }
         }
       );
-      if (!wykonanie.ok) throw new Error("Dla tego ogłoszenia trwa już inna operacja importu. Zakończ ją lub wróć do karty, w której została rozpoczęta.");
+      if (!wykonanie.ok) { planOperacji=null; throw new Error(komunikatOdmowyOperacji(wykonanie)); }
       const {wynikWprowadzenia,powiazanie,operacja}=wykonanie.wynik;
       if (!powiazanie.terms.length) {
         await zwolnijNiepotwierdzonyClaim(operacja);
@@ -2341,15 +2444,26 @@
     state.analizaTerminowWykonana=true;
     state.analizaWykazalaBraki=state.missingTerms.length>0;
     state.mappingVerifiedThisSession=false;
+    state.powiazanieZaufane=null;
     if (learn) {
       if (!await saveMapping(source,origin) || !czyAktualny()) return false;
     }
-    if (MODE === "add" && state.weryfikacjaOtwartejKarty?.status === "VERIFIED" && state.weryfikacjaOtwartejKarty.task?.queueContext) {
+    const zaufanie = await ocenZaufanieBiezacegoPowiazania(source);
+    if (!czyAktualny()) return false;
+    if (zaufanie.zaufane) {
+      // Ręcznie potwierdzona, materialnie niezmieniona para: bez ponownego pytania (również przy podobieństwie < 95%).
+      state.mappingVerifiedThisSession = true;
+      state.powiazanieZaufane = {...zaufanie,sourceUrl:source.url};
+      diagnostykaPowiazania("TRUSTED",zaufanie);
+      await reconcileBiezacejKolejki();
+      if (!czyAktualny()) return false;
+      compareTerms();
+    } else if (MODE === "add" && state.weryfikacjaOtwartejKarty?.status === "VERIFIED" && state.weryfikacjaOtwartejKarty.task?.queueContext) {
       state.mappingVerifiedThisSession = state.weryfikacjaOtwartejKarty.task.queueContext.sourceUrl === source.url && titleSimilarity(state.eventisTitle,source.title) >= state.settings.mappingWarningThreshold;
     } else if (titleSimilarity(state.eventisTitle,source.title) > PROGI_WYSZUKIWANIA.AUTOMATYCZNE_POTWIERDZENIE_MAPOWANIA) {
-      await verifyMapping();
+      await verifyMapping({automatycznie:true});
       if (!czyAktualny()) return false;
-    }
+    } else diagnostykaPowiazania("REVIEW_REQUIRED",zaufanie);
     state.status="SOURCE_READY";
     render();
     return true;
@@ -2378,8 +2492,37 @@
     }
   }
 
-  async function verifyMapping() {
+  function diagnostykaPowiazania(wynik, zaufanie) {
+    if (!state.settings.debug && sessionStorage.getItem("eventisSyncDebug") !== "1") return;
+    console.debug("Eventis Sync powiązanie",{wynik,powod:zaufanie?.powod,eventisId:state.eventisId,organizacja:state.organization,zrodlo:state.source?.url});
+  }
+
+  /** Szuka trwałej ręcznej decyzji dla pary (organizacja, Eventis ID, źródło) w obu magazynach: edytora i listy. */
+  async function ocenZaufanieBiezacegoPowiazania(source) {
+    if (!source || !state.organization || MODE !== "edit" || mappingState().kind === "danger") return {zaufane:false,powod:"BRAK_KONTEKSTU"};
+    const dane = await storageGet(["mappings",MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN]);
+    const magazyn = dane[MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN];
+    const mapowanie = (dane.mappings || {})[mappingKey(state.organization,state.eventisId)];
+    const wpisListy = MAPOWANIA_WYDARZEN.normalizujMagazynMapowan(magazyn).entries[MAPOWANIA_WYDARZEN.kluczMapowania(state.organization,normalize(source.title))];
+    const kontekst = {organization:state.organization,eventisEventId:state.eventisId,sourceTrainingId:source.id || null,
+      sourceUrl:source.url,sourceTitle:source.title,eventisTitle:state.eventisTitle || getEventisTitle()};
+    const konflikty = MAPOWANIA_WYDARZEN.znajdzSprzeczneDecyzje(magazyn,state.organization,state.eventisId,source.title);
+    const kandydaci = [
+      mapowanie?.status === "ACTIVE" ? mapowanie.verification : null,
+      wpisListy && String(wpisListy.eventId) === String(state.eventisId) ? MAPOWANIA_WYDARZEN.weryfikacjaZDecyzjiListy(wpisListy) : null
+    ].filter(Boolean);
+    let pierwszyWynik = {zaufane:false,powod:"BRAK_WERYFIKACJI"};
+    for (const weryfikacja of kandydaci) {
+      const wynik = MAPOWANIA_WYDARZEN.ocenZaufanePowiazanie(weryfikacja,kontekst,konflikty);
+      if (wynik.zaufane) return wynik;
+      if (pierwszyWynik.powod === "BRAK_WERYFIKACJI") pierwszyWynik = wynik;
+    }
+    return pierwszyWynik;
+  }
+
+  async function verifyMapping(opcje = {}) {
     if (!state.source) return;
+    const automatycznie = opcje?.automatycznie === true;
     const identyfikatorWyszukiwania = state.searchRequestId;
     const kontekst = state.kontekstWydarzenia;
     const organizacja = state.organization;
@@ -2395,12 +2538,35 @@
     state.mappingVerifiedThisSession=true;
     await reconcileBiezacejKolejki();
     if (!czyAktualny()) return;
+    const teraz = new Date().toISOString();
+    const weryfikacja = MAPOWANIA_WYDARZEN.utworzWeryfikacje({
+      method:automatycznie ? MAPOWANIA_WYDARZEN.METODY_WERYFIKACJI.AUTOMATYCZNA : MAPOWANIA_WYDARZEN.METODY_WERYFIKACJI.RECZNA,
+      organization:state.organization,eventisEventId:state.eventisId,sourceTrainingId:state.source.id || null,sourceUrl:state.source.url,
+      eventisTitle:state.eventisTitle,sourceTitle:state.source.title,similarity:ms.score,verifiedBy:state.settings.operatorInitial || "K"
+    },teraz);
     if (state.mapping) {
       const { mappings = {} } = await storageGet(["mappings"]);
       const key=mappingKey(state.organization,state.eventisId);
-      if(mappings[key]) { mappings[key].lastVerifiedAt=new Date().toISOString(); mappings[key].confidence=ms.score; mappings[key].status="ACTIVE"; await storageSet({mappings}); state.mapping=mappings[key]; }
+      if(mappings[key]) {
+        mappings[key].lastVerifiedAt=teraz; mappings[key].confidence=ms.score; mappings[key].status="ACTIVE";
+        // Automatyczne potwierdzenie nie zastępuje wcześniejszej ręcznej decyzji o tej samej parze.
+        const reczna = mappings[key].verification?.method === MAPOWANIA_WYDARZEN.METODY_WERYFIKACJI.RECZNA;
+        if (!automatycznie || !reczna) { mappings[key].verification = weryfikacja; mappings[key].verifiedManually = !automatycznie || !!mappings[key].verifiedManually; }
+        await storageSet({mappings}); state.mapping=mappings[key];
+      }
     }
-    await audit("MAPPING_VERIFIED_THIS_SESSION",{score:ms.score,sourceUrl:state.source.url});
+    if (!automatycznie && czyAktualny()) {
+      // Ta sama decyzja trafia do wspólnej pamięci listy, aby lista i edycja miały jedno źródło prawdy dla pary.
+      const wspolna = await storageGet(MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN);
+      const magazyn = MAPOWANIA_WYDARZEN.zapiszMapowanie(wspolna[MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN],{
+        organization:state.organization,sourceTitle:state.source.title,normalizedTitle:normalize(state.source.title),eventId:state.eventisId,
+        eventUrl:location.href,eventTitle:state.eventisTitle,resolutionSource:"manual",sourceUrl:state.source.url,
+        sourceTrainingId:state.source.id || null,verification:weryfikacja,lastVerifiedAt:teraz
+      },teraz);
+      await storageSet({[MAPOWANIA_WYDARZEN.KLUCZ_STORAGE_MAPOWAN]:magazyn});
+      state.powiazanieZaufane = {zaufane:true,powod:"POTWIERDZONO_TERAZ",weryfikacja,sourceUrl:state.source.url};
+    }
+    await audit(automatycznie ? "MAPPING_VERIFIED_AUTO" : "MAPPING_VERIFIED_MANUAL",{score:ms.score,sourceUrl:state.source.url});
     compareTerms(); render();
   }
 
@@ -2420,8 +2586,10 @@
     const identyfikatoryKolejki = (znalezione.zadanie.identyfikatoryKolejki || []).filter(id => aktywneId.has(id));
     if (!identyfikatoryKolejki.length) return;
     const stanMapowania = mappingState();
-    const gotoweMapowanie = NARZEDZIA_LISTY.czyMapowanieGotoweDoAutomatyzacji(state.mapping,state.settings.mappingWarningThreshold);
-    if (!state.source || !czyMapowanieDotyczyZrodla(state.mapping,state.source) || !gotoweMapowanie || stanMapowania.kind !== "ok") {
+    const zaufane = !!(state.powiazanieZaufane?.zaufane && state.powiazanieZaufane.sourceUrl === state.source?.url);
+    const gotoweMapowanie = zaufane || NARZEDZIA_LISTY.czyMapowanieGotoweDoAutomatyzacji(state.mapping,state.settings.mappingWarningThreshold);
+    if (!state.source || (!zaufane && !czyMapowanieDotyczyZrodla(state.mapping,state.source)) || !gotoweMapowanie
+      || (stanMapowania.kind !== "ok" && !(zaufane && stanMapowania.kind === "warning"))) {
       state.status = "ERROR";
       state.lastError = "Automatyczna kolejka została zatrzymana: karta nie ma aktywnego, zgodnego i wcześniej zweryfikowanego mapowania SEMPER/IIST.";
       render();
@@ -2682,7 +2850,7 @@
           } finally { state.trwaWypelnianieOperacji=false; }
         }
       );
-      if (!wykonanie.ok) throw new Error("Dla tego ogłoszenia trwa już inna operacja importu. Zakończ ją lub wróć do karty, w której została rozpoczęta.");
+      if (!wykonanie.ok) throw new Error(komunikatOdmowyOperacji(wykonanie));
       const wynikWprowadzenia=wykonanie.wynik;
       if (!wynikWprowadzenia.dodane.length) {
         await zwolnijNiepotwierdzonyClaim(planOperacji);
@@ -2778,7 +2946,10 @@
       ? wyroznijRozniceTytulow(state.eventisTitle||"Nie odczytano tytułu",source.title)
       : null;
     let warning="";
-    if (remembered) {
+    const zaufane = !!(source && state.mappingVerifiedThisSession && state.powiazanieZaufane?.zaufane && state.powiazanieZaufane.sourceUrl === source.url);
+    if (zaufane) {
+      warning=`<div class="esync-success esync-powiazanie-zaufane"><b>✓ Powiązanie zapamiętane i zweryfikowane</b><div class="esync-small">Potwierdzone wcześniej dla tej pary ogłoszenia i szkolenia${state.powiazanieZaufane.weryfikacja?.verifiedAt ? ` (${esc(new Date(state.powiazanieZaufane.weryfikacja.verifiedAt).toLocaleDateString("pl-PL"))})` : ""}. Podobieństwo tytułów: ${score}%.</div><button type="button" id="esync-zmien-przypisanie" class="esync-btn esync-zmien-przypisanie" style="margin-top:6px">Zmień przypisanie</button></div>`;
+    } else if (remembered) {
       if (state.mapowanieZListy) warning=`<div class="esync-success"><b>✓ Rozpoznano z pamięci</b><div class="esync-small">Powiązanie ogłoszenia #${esc(state.eventisId)} z ${esc(state.organization)} zostało odczytane z listy.</div></div>`;
       else if(ms.kind==="danger") warning=`<div class="esync-danger"><b>🔴 Podejrzane powiązanie — operacje zablokowane</b><div class="esync-small">Podobieństwo tytułów: ${score}%. Wybierz właściwe szkolenie.</div></div>`;
       else if(!state.mappingVerifiedThisSession) warning=`<div class="${statusClass}"><b>⚠ Zapamiętane powiązanie — sprawdź</b><div class="esync-small">Link oszczędza wyszukiwanie, ale przed zmianą Eventis porównaj oba tytuły i potwierdź zgodność.</div><div class="esync-progress"><i style="width:${score}%"></i></div><div class="esync-small">Podobieństwo tytułów: ${score}%</div></div>`;
@@ -2844,8 +3015,12 @@
 
   function renderPendingCard(){
     const karta = renderujStanOperacji();
-    return karta + (state.pendingOperation && state.pendingOperation.status !== "CLAIMED" && !czyTrwaZapis()
-      ? `<div class="esync-card"><button id="esync-release-operation" class="esync-btn" style="width:100%">Zwolnij blokadę</button><div class="esync-small">Przerwij oczekiwanie bez potwierdzania zapisu. Dane w formularzu pozostaną; pozycje kolejki będą wymagały sprawdzenia.</div></div>` : "");
+    const blokada = state.blokadaOperacji ? `<div class="esync-card esync-blokada-operacji"><div class="esync-warning"><b>${state.blokadaOperacji.odswiez ? "Odśwież kartę przed uzupełnieniem" : "Inna próba dla tego ogłoszenia"}</b><div class="esync-small">${esc(state.blokadaOperacji.komunikat)}</div>${state.blokadaOperacji.odswiez
+      ? '<button id="esync-odswiez-karte" class="esync-btn primary" style="width:100%;margin-top:7px">Sprawdź zapis (odśwież kartę)</button>'
+      : '<button id="esync-anuluj-inna-probe" class="esync-btn" style="width:100%;margin-top:7px">Anuluj tamtą próbę i sprawdź</button>'}</div></div>` : "";
+    const anulowanie = state.pendingOperation && !state.trwaWypelnianieOperacji && !czyTrwaZapis()
+      ? `<div class="esync-card"><button id="esync-release-operation" class="esync-btn" style="width:100%">Anuluj próbę / Odblokuj i sprawdź</button><div class="esync-small">Kończy oczekiwanie bez oznaczania zapisu jako wykonanego. Dane w formularzu pozostaną; pozycje kolejki wrócą do sprawdzenia i ponowienia brakujących.</div></div>` : "";
+    return blokada + karta + anulowanie;
   }
 
   function renderujStanOperacji(){
@@ -2853,7 +3028,7 @@
     if (state.zapis?.saveState === "WAITING_FOR_EVENTIS") return `<div class="esync-card"><div class="esync-neutralny"><b>Oczekiwanie na potwierdzenie Eventis…</b></div></div>`;
     if (state.zapis?.saveState === "SUCCESS") return `<div class="esync-card"><div class="esync-success"><b>✓ Zmiany zostały zapisane w Eventis.</b></div></div>`;
     if (state.zapis?.saveState === "EXPLICIT_ERROR") return `<div class="esync-card"><div class="esync-danger"><b>Eventis nie zapisał zmian.</b><div class="esync-small">${esc(state.zapis.przyczyna || "")}</div>${state.pendingOperation?`<button id="esync-reject-save" class="esync-btn danger" style="width:100%;margin-top:7px">Rozlicz nieudany zapis</button>`:""}</div></div>`;
-    if (state.zapis?.saveState === "UNKNOWN") return `<div class="esync-card"><div class="esync-warning"><b>Nie udało się automatycznie potwierdzić zapisu.</b><button id="esync-check-save" class="esync-btn" style="width:100%;margin-top:7px">Sprawdź ponownie</button><button id="esync-confirm-save" class="esync-btn good" style="width:100%;margin-top:7px">Potwierdzam, że zapisano</button><button id="esync-reject-save" class="esync-btn danger" style="width:100%;margin-top:7px">Eventis zgłosił błąd</button></div></div>`;
+    if (state.zapis?.saveState === "UNKNOWN") return `<div class="esync-card"><div class="esync-warning"><b>Nie udało się automatycznie potwierdzić zapisu.</b><div class="esync-small">Najpewniej sprawdzisz to odczytem zapisanych terminów: po odświeżeniu karty rozszerzenie porówna je z oczekiwanymi i uzupełni tylko brakujące.</div><button id="esync-odswiez-karte" class="esync-btn primary" style="width:100%;margin-top:7px">Sprawdź zapis (odśwież kartę)</button><button id="esync-check-save" class="esync-btn" style="width:100%;margin-top:7px">Sprawdź ponownie</button><button id="esync-confirm-save" class="esync-btn good" style="width:100%;margin-top:7px">Potwierdzam, że zapisano</button><button id="esync-reject-save" class="esync-btn danger" style="width:100%;margin-top:7px">Eventis zgłosił błąd</button></div></div>`;
     if(!state.pendingOperation) {
       if(state.status==="SAVED") return `<div class="esync-card"><div class="esync-success"><b>✓ Zapis Eventis potwierdzony</b><div class="esync-small">Rozliczono wyłącznie terminy przypisane do operacji.</div></div></div>`;
       if(state.status==="SAVE_ERROR") return `<div class="esync-card"><div class="esync-danger"><b>✕ Błąd zapisu Eventis</b><div class="esync-small">${esc(state.lastError||"Zapis nie został potwierdzony.")}</div></div></div>`;
@@ -3080,7 +3255,29 @@
         toast("Blokada zwolniona. Sprawdź dane formularza przed zapisem.");
       }
     });
-    $("#esync-verify")?.addEventListener("click",verifyMapping);
+    $("#esync-verify")?.addEventListener("click",() => verifyMapping());
+    $("#esync-odswiez-karte")?.addEventListener("click",() => location.reload());
+    $("#esync-anuluj-inna-probe")?.addEventListener("click",async () => {
+      const blokada = state.blokadaOperacji;
+      if (!blokada) return;
+      const wynik = await chrome.runtime.sendMessage({type:"RELEASE_PENDING_OPERATION",klucz:blokada.klucz,identyfikatorOperacji:blokada.operationId});
+      if (!wynik?.ok) return toast(wynik?.message || wynik?.error || "Nie udało się anulować tamtej próby.");
+      state.blokadaOperacji = null;
+      await odswiezKolejke();
+      compareTerms();
+      render();
+      toast("Anulowano tamtą próbę. Pozycje kolejki wymagają sprawdzenia — uzupełniane będą tylko brakujące terminy.");
+    });
+    $("#esync-zmien-przypisanie")?.addEventListener("click",() => {
+      // Zmiana przypisania wymaga świadomego wyboru nowego źródła; zapamiętana decyzja zostanie zastąpiona dopiero nowym wyborem.
+      state.mappingVerifiedThisSession = false;
+      state.powiazanieZaufane = null;
+      render();
+      const pole = $("#esync-source-url");
+      pole?.focus();
+      pole?.select?.();
+      toast("Wklej nowy link szkolenia lub użyj wyszukiwania. Do czasu nowego wyboru operacje wymagają potwierdzenia.");
+    });
     $("#esync-refresh")?.addEventListener("click",()=>{compareTerms();render();});
     $$('[data-reczne-potwierdzenie]',$("#esync-root")||document).forEach(przycisk=>przycisk.addEventListener("click",()=>przelaczRecznePotwierdzenie(przycisk.dataset.recznePotwierdzenie)));
     $("#esync-rozpoznaj-dodawanie")?.addEventListener("click",rozpoznajNatywneDodawanie);
@@ -3204,7 +3401,9 @@
         const poprzedniTytul = state.mapowanieZListy?.normalizedTitle || "";
         const mapowanieReczne = nowe?.resolutionSource === "manual" ? nowe : null;
         const mappingNowszy = state.mapping && String(state.mapping.learnedAt || "") >= String(mapowanieReczne?.updatedAt || "");
-        if ((nowe?.normalizedTitle || "") !== poprzedniTytul && !mappingNowszy) {
+        // Zapis potwierdzenia bieżącej pary (np. z tej karty) nie może resetować widoku ani ponownie szukać źródła.
+        const dotyczyBiezacegoZrodla = !!(state.source && nowe && normalize(state.source.title) === nowe.normalizedTitle);
+        if ((nowe?.normalizedTitle || "") !== poprzedniTytul && !mappingNowszy && !dotyczyBiezacegoZrodla) {
           state.searchRequestId++;
           state.mapowanieZListy = mapowanieReczne;
           state.source = null;
@@ -3215,6 +3414,34 @@
           if (mapowanieReczne) onSearch({mapowanie:mapowanieReczne});
           else render();
         }
+      }
+    });
+    chrome.runtime.onMessage.addListener((wiadomosc, nadawca, odpowiedz) => {
+      if (nadawca.id !== chrome.runtime.id || wiadomosc?.type !== "OPERACJA_ANULOWANA") return;
+      if (identyfikatorOperacji(state.pendingOperation) !== wiadomosc.operationId) return;
+      // Anulowanie z innej karty lub ustawień: przerywamy mutację DOM i oddajemy sterowanie użytkownikowi.
+      state.przerwijOperacje = true;
+      state.pendingOperation = null;
+      state.pendingLooksSaved = false;
+      zakonczObserwacjeZapisu();
+      sessionStorage.removeItem(KLUCZ_OCZEKUJACEGO_ZAPISU);
+      state.zapis = {saveState:"IDLE"};
+      state.status = "ERROR";
+      state.lastError = "Tę próbę anulowano. Nie zapisuj tego formularza bez sprawdzenia — odśwież kartę, aby odczytać zapisane terminy.";
+      render();
+      toast(state.lastError);
+      odpowiedz?.({ok:true});
+    });
+    // Odnawianie krótkiej dzierżawy tylko podczas rzeczywistego wypełniania formularza.
+    setInterval(() => {
+      const operacja = state.pendingOperation;
+      if (!state.trwaWypelnianieOperacji || operacja?.status !== "CLAIMED") return;
+      chrome.runtime.sendMessage({type:"HEARTBEAT_PENDING_OPERATION",klucz:kluczStorageOperacji(operacja),identyfikatorOperacji:identyfikatorOperacji(operacja)}).catch(() => {});
+    },10000);
+    window.addEventListener("pagehide",() => {
+      const operacja = state.pendingOperation;
+      if (operacja?.status === "CLAIMED" && operacja.createdPageLoadId === PAGE_LOAD_ID) {
+        chrome.runtime.sendMessage({type:"ZWOLNIJ_CLAIM",klucz:kluczStorageOperacji(operacja),identyfikatorOperacji:identyfikatorOperacji(operacja)}).catch(() => {});
       }
     });
     const obserwatorFormularza = new MutationObserver(zmiany => {

@@ -63,6 +63,7 @@
       ],
       "js": [
         "shared/config.js",
+        "shared/organizator-eventis.js",
         "shared/wyszukiwanie.js",
         "shared/terminy.js",
         "shared/arkusz.js",
@@ -80,6 +81,12 @@
       "matches": ["https://eventis.pl/*", "https://*.eventis.pl/*"],
       "js": ["shared/host-panelu.js"],
       "css": ["content/eventis.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://eventis.local/"],
+      "js": ["shared/wyszukiwanie.js", "shared/terminy.js", "shared/arkusz.js", "shared/kolejka-eventis.js", "shared/import-eventis-local.js", "content/eventis-local.js"],
+      "css": ["content/eventis-local.css"],
       "run_at": "document_idle"
     }
   ],

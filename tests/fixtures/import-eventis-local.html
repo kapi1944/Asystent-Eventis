@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="pl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Symulacja tabeli SEMPER</title>
+<style>.btn { padding: .4rem .6rem; } .wykryty { border: 1px solid blue; color: blue; }</style>
+<span id="kopiowanie"><button id="btn-kopiuj-semper" class="btn btn-primary" type="button">Kopij SEMPER (9)</button></span>
+<table id="oczekujace-testowe">
+  <thead><tr><th>Termin</th><th>Szkolenie</th><th>Miasto</th><th>SEMPER</th><th>IIST</th></tr></thead>
+  <tbody></tbody>
+</table>
+<script>
+  // Kontrakt wyłącznie testowy. Te znaczniki nie opisują strony Pawła.
+  globalThis.odczytajWierszeEventisLocal = dokument => {
+    const tabela = dokument.querySelector('#oczekujace-testowe');
+    if (!tabela) return { problem: 'Brak tabeli SEMPER.' };
+    if (tabela.getAttribute('aria-busy') === 'true') return { problem: 'Wczytywanie listy SEMPER.' };
+    if (tabela.tHead?.rows[0]?.cells[3]?.textContent !== 'SEMPER') return { problem: 'Zmieniono strukturę tabeli SEMPER.' };
+    return { wiersze: [...tabela.tBodies[0].rows].filter(wiersz => !wiersz.hidden).map(wiersz => {
+      const [daty, tytul, miasto, semper] = wiersz.cells;
+      let stanSemper = 'nieznany';
+      if (wiersz.cells.length === 5 && semper) {
+        if (semper.querySelector('[data-zweryfikowano]')) stanSemper = 'obsluzony';
+        else if (semper.querySelector('[data-wykryto]')) stanSemper = 'wykryty';
+        else if (!semper.children.length && !semper.textContent.trim()) stanSemper = 'brakuje';
+      }
+      return {
+        identyfikator: wiersz.dataset.termin,
+        stanSemper,
+        potwierdzony: wiersz.dataset.potwierdzony === 'tak',
+        tytul: tytul?.textContent,
+        daty: daty?.textContent,
+        miasto: miasto?.textContent
+      };
+    }) };
+  };
+
+  globalThis.ustawWierszeTestowe = wiersze => {
+    const tresc = document.querySelector('#oczekujace-testowe tbody');
+    tresc.replaceChildren();
+    for (const [identyfikator, stan, tytul = 'Prawo pracy', daty = '2026-11-23', miasto = 'Online'] of wiersze) {
+      const wiersz = tresc.insertRow();
+      wiersz.dataset.termin = identyfikator;
+      wiersz.dataset.potwierdzony = 'tak';
+      for (const wartosc of [daty, tytul, miasto]) wiersz.insertCell().textContent = wartosc;
+      const semper = wiersz.insertCell();
+      if (stan === 'wykryty') semper.innerHTML = '<span class="wykryty" data-wykryto>●</span>';
+      else if (stan === 'obsluzony') semper.innerHTML = '<span data-zweryfikowano>✓</span>';
+      else if (stan === 'nieznany') semper.textContent = '?';
+      wiersz.insertCell().textContent = 'IIST';
+    }
+  };
+</script>
+</html>

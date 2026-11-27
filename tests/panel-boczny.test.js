@@ -22,7 +22,8 @@ function utworzWorker({obslugiwany = true,bladOtwarcia = false,zdarzeniaNatywne 
     sidePanel:obslugiwany ? {onOpened:zdarzeniaNatywne ? {addListener:funkcja=>zdarzenia.otwarcie=funkcja} : undefined,onClosed:zdarzeniaNatywne ? {addListener:funkcja=>zdarzenia.zamkniecie=funkcja} : undefined,getOptions:async ({tabId:identyfikator})=>opcjePanelu.findLast(opcje=>opcje.tabId===identyfikator),setOptions:async opcje=>opcjePanelu.push(opcje),open:async opcje=>{otwarcia.push(opcje);if(bladOtwarcia) throw Error("Brak gestu użytkownika");}} : undefined
   };
   maszyna.runInNewContext(pliki.readFileSync(require.resolve("../background.js"),"utf8"),{
-    chrome,URL,importScripts(){},EventisSyncConfig:{DEFAULT_SETTINGS:{}},KlientMostuArkuszaEventis:{},console
+    chrome,URL,importScripts(){},EventisSyncConfig:{DEFAULT_SETTINGS:{}},KlientMostuArkuszaEventis:{},console,
+    NarzedziaImportuEventisLocal:require("../shared/import-eventis-local")
   });
   return {chrome,zapis,przekazane,otwarcia,opcjePanelu,zdarzenia,karta,okno,zapytania,wyslij:(wiadomosc,nadawca={url:chrome.runtime.getURL("sidepanel.html")})=>new Promise(rozwiaz=>obsluga(wiadomosc,nadawca,rozwiaz))};
 }
@@ -31,7 +32,9 @@ test("otwarcie panelu zapisuje tryb dopiero po sukcesie i pozostawia fallback be
   const worker = utworzWorker();
   asercje.equal((await worker.wyslij({type:"OTWORZ_PANEL_BOCZNY"},{tab:worker.karta})).ok,true);
   asercje.equal(worker.zapis.eventisTrybPanelu,"boczny");
-  asercje.equal(worker.otwarcia[0].tabId,17);
+  // Jeden panel na okno: gest otwiera panel okna, który zostaje widoczny na kolejnych kartach.
+  asercje.equal(worker.otwarcia[0].windowId,1);
+  asercje.equal(worker.otwarcia[0].tabId,undefined);
   for (const opcje of [{obslugiwany:false},{bladOtwarcia:true}]) {
     const worker = utworzWorker(opcje);
     asercje.equal((await worker.wyslij({type:"OTWORZ_PANEL_BOCZNY"},{tab:worker.karta})).ok,false);
@@ -39,13 +42,10 @@ test("otwarcie panelu zapisuje tryb dopiero po sukcesie i pozostawia fallback be
   }
 });
 
-test("panel jest dostępny tylko na kartach Eventis, także po zmianie adresu i aktywnej karty",async () => {
+test("panel okna jest włączony globalnie; per karta zmienia się tylko dostępność ikony, bez zamykania panelu",async () => {
   const worker = utworzWorker();
   await new Promise(setImmediate);
-  asercje.equal(worker.opcjePanelu[0].enabled,false);
-  asercje.equal(worker.opcjePanelu[0].tabId,undefined);
-  asercje.equal(worker.opcjePanelu.at(-1).tabId,17);
-  asercje.equal(worker.opcjePanelu.at(-1).enabled,true);
+  asercje.equal(JSON.stringify(worker.opcjePanelu),JSON.stringify([{path:"sidepanel.html",enabled:true}]));
   for (const [adres,dostepny] of [
     ["https://crm-semper.pl/crm/",false],
     ["chrome://extensions/",false],
@@ -66,22 +66,24 @@ test("panel jest dostępny tylko na kartach Eventis, także po zmianie adresu i 
     worker.karta.url=adres;
     worker.zdarzenia.aktualizacja(17,{url:adres},worker.karta);
     await new Promise(setImmediate);
-    asercje.equal(worker.opcjePanelu.at(-1).enabled,dostepny,adres);
+    await new Promise(setImmediate);
+    asercje.equal(worker.zdarzenia.akcja.dostepna,dostepny,adres);
+    const widok = await worker.wyslij({type:"PRZEKAZ_DO_PANELU",identyfikatorOkna:1,wiadomosc:{type:"POBIERZ_WIDOK_PANELU"}});
+    asercje.equal(widok.ok,dostepny,adres);
+    if (!dostepny) asercje.equal(widok.kod,"NIE_EVENTIS");
   }
+  // Żadnego nadpisania per karta: Chrome zamknąłby wtedy cały panel okna.
+  asercje.equal(worker.opcjePanelu.length,1);
   worker.karta.url="https://obcy.pl/";
   worker.zdarzenia.aktywacja({tabId:17});
   await new Promise(setImmediate);
-  asercje.equal(worker.opcjePanelu.at(-1).enabled,false);
   worker.zdarzenia.klikniecie(worker.karta);
   asercje.equal((await worker.wyslij({type:"OTWORZ_PANEL_BOCZNY"},{tab:worker.karta})).ok,false);
   asercje.equal(worker.otwarcia.length,0);
-  worker.karta.url="https://eventis.pl/company/listevents";
-  worker.zdarzenia.aktywacja({tabId:17});
-  await new Promise(setImmediate);
-  asercje.equal(worker.opcjePanelu.at(-1).enabled,true);
   asercje.equal(worker.zapis.eventisTrybPanelu,undefined);
+  // Do content scriptu trafiły wyłącznie odczyty widoku z kart Eventis (6 adresów), nigdy z obcych domen.
+  asercje.equal(worker.przekazane.length,6);
 });
-
 test("akcje panelu trafiają tylko do aktywnej karty Eventis; zmiana karty odrzuca stare akcje",async () => {
   const worker = utworzWorker();
   const akcja = {type:"PRZEKAZ_DO_PANELU",identyfikatorKarty:17,wiadomosc:{type:"AKCJA_PANELU",indeks:0}};
@@ -142,9 +144,9 @@ test("zdarzenia Chrome oraz cykl portu zmieniają widoczność, nigdy preferencj
   worker.zdarzenia.zamkniecie({tabId:17,windowId:1});
   asercje.equal(await stan(),"CLOSED");
   let wiadomosc,rozlacz;
-  worker.zdarzenia.polaczenie({name:"panel-boczny",sender:{url:worker.chrome.runtime.getURL("sidepanel.html?karta=17")},postMessage(){},
+  worker.zdarzenia.polaczenie({name:"panel-boczny",sender:{url:worker.chrome.runtime.getURL("sidepanel.html")},postMessage(){},
     onMessage:{addListener:obsluga=>wiadomosc=obsluga},onDisconnect:{addListener:obsluga=>rozlacz=obsluga}});
-  wiadomosc({identyfikatorKarty:17,widoczny:true});
+  wiadomosc({identyfikatorOkna:1,widoczny:true});
   asercje.equal(await stan(),"OPEN");
   rozlacz();
   asercje.equal(await stan(),"CLOSED");
@@ -153,14 +155,16 @@ test("zdarzenia Chrome oraz cykl portu zmieniają widoczność, nigdy preferencj
   asercje.equal(worker.otwarcia.length,0);
 });
 
-test("bez zdarzeń nowszych niż Chrome 120 port odtwarza widoczność po restarcie",async () => {
+test("bez zdarzeń nowszych niż Chrome 120 port odtwarza stan po restarcie; zasłonięte okno nie zamyka panelu",async () => {
   const worker = utworzWorker({zdarzeniaNatywne:false,zapis:{eventisTrybPanelu:"boczny"}});
-  let wiadomosc;
-  worker.zdarzenia.polaczenie({name:"panel-boczny",sender:{url:worker.chrome.runtime.getURL("sidepanel.html?karta=17")},postMessage(){},
-    onMessage:{addListener:obsluga=>wiadomosc=obsluga},onDisconnect:{addListener(){}}});
-  wiadomosc({identyfikatorKarty:17,widoczny:true});
+  let wiadomosc,rozlacz;
+  worker.zdarzenia.polaczenie({name:"panel-boczny",sender:{url:worker.chrome.runtime.getURL("sidepanel.html")},postMessage(){},
+    onMessage:{addListener:obsluga=>wiadomosc=obsluga},onDisconnect:{addListener:obsluga=>rozlacz=obsluga}});
+  wiadomosc({identyfikatorOkna:1,widoczny:true});
   asercje.equal((await worker.wyslij({type:"CZY_AKTYWNY_KONTEKST_PANELU"},{tab:worker.karta})).stan,"OPEN");
-  wiadomosc({identyfikatorKarty:17,widoczny:false});
+  wiadomosc({identyfikatorOkna:1,widoczny:false});
+  asercje.equal((await worker.wyslij({type:"CZY_AKTYWNY_KONTEKST_PANELU"},{tab:worker.karta})).stan,"OPEN");
+  rozlacz();
   asercje.equal((await worker.wyslij({type:"CZY_AKTYWNY_KONTEKST_PANELU"},{tab:worker.karta})).stan,"CLOSED");
   asercje.equal(worker.zapis.eventisTrybPanelu,"boczny");
   asercje.equal(worker.otwarcia.length,0);
@@ -179,42 +183,40 @@ test("zmiana karty podczas pobierania odrzuca spóźnioną odpowiedź",async () 
   asercje.equal((await wynik).ok,false);
 });
 
-test("brak identyfikatora akcji i panel przypisany innej karcie są odrzucane",async () => {
+test("akcja bez identyfikatora karty albo dla innej karty niż aktywna jest odrzucana",async () => {
   const worker = utworzWorker();
   const wynik = await worker.wyslij({type:"PRZEKAZ_DO_PANELU",wiadomosc:{type:"AKCJA_PANELU"}});
   asercje.equal(wynik.ok,false);
-  const innaKarta = await worker.wyslij({type:"PRZEKAZ_DO_PANELU",wiadomosc:{type:"POBIERZ_WIDOK_PANELU"}},
-    {url:worker.chrome.runtime.getURL("sidepanel.html?karta=18")});
+  asercje.equal(wynik.kod,"KONTEKST_ZMIENIONY");
+  const innaKarta = await worker.wyslij({type:"PRZEKAZ_DO_PANELU",identyfikatorKarty:18,wiadomosc:{type:"AKCJA_PANELU"}});
   asercje.equal(innaKarta.ok,false);
   asercje.equal(worker.przekazane.length,0);
 });
 
-test("wyścig konfiguracji i usunięcie karty nie przywracają nieaktualnych opcji",async () => {
+test("brak content scriptu (Receiving end does not exist) to stan chwilowy, nie błąd panelu",async () => {
   const worker = utworzWorker();
-  await new Promise(setImmediate);
-  const odczyt = worker.chrome.sidePanel.getOptions;
-  let dokoncz;
-  worker.chrome.sidePanel.getOptions=()=>new Promise(odpowiedz=>dokoncz=odpowiedz);
-  worker.karta.url="https://google.com/";
-  worker.zdarzenia.aktualizacja(17,{url:worker.karta.url},worker.karta);
-  await new Promise(setImmediate);
-  worker.karta.url="https://eventis.pl/event/edit/2";
-  worker.zdarzenia.aktualizacja(17,{url:worker.karta.url},worker.karta);
-  worker.chrome.sidePanel.getOptions=odczyt;
-  dokoncz({enabled:true,path:"sidepanel.html?karta=17"});
-  await new Promise(setImmediate);
-  asercje.equal(worker.opcjePanelu.at(-1).enabled,true);
-  worker.chrome.sidePanel.getOptions=()=>new Promise(odpowiedz=>dokoncz=odpowiedz);
-  worker.karta.url="https://google.com/";
-  worker.zdarzenia.aktualizacja(17,{url:worker.karta.url},worker.karta);
-  await new Promise(setImmediate);
-  worker.zdarzenia.usuniecie(17);
-  dokoncz({enabled:true});
-  await new Promise(setImmediate);
-  asercje.equal(worker.opcjePanelu.at(-1).enabled,true);
+  worker.chrome.tabs.sendMessage=async()=>{ throw new Error("Could not establish connection. Receiving end does not exist."); };
+  const widok = await worker.wyslij({type:"PRZEKAZ_DO_PANELU",identyfikatorOkna:1,wiadomosc:{type:"POBIERZ_WIDOK_PANELU"}});
+  asercje.equal(widok.ok,false);
+  asercje.equal(widok.kod,"KARTA_NIEGOTOWA");
+  worker.karta.status="loading";
+  const akcja = await worker.wyslij({type:"PRZEKAZ_DO_PANELU",identyfikatorOkna:1,identyfikatorKarty:17,wiadomosc:{type:"AKCJA_PANELU"}});
+  asercje.equal(akcja.kod,"KARTA_NIEGOTOWA");
 });
 
-test("host przywraca preferencję boczną, pokazuje przycisk i respektuje zamknięcie oraz wybór pływającego",async () => {
+test("zmiany adresu, aktywacja i usunięcie karty nie nadpisują opcji panelu okna",async () => {
+  const worker = utworzWorker();
+  await new Promise(setImmediate);
+  for (const adres of ["https://google.com/","https://eventis.pl/event/edit/2","https://google.com/"]) {
+    worker.karta.url=adres;
+    worker.zdarzenia.aktualizacja(17,{url:adres},worker.karta);
+    worker.zdarzenia.aktywacja({tabId:17});
+  }
+  worker.zdarzenia.usuniecie(17);
+  await new Promise(setImmediate);
+  asercje.equal(JSON.stringify(worker.opcjePanelu),JSON.stringify([{path:"sidepanel.html",enabled:true}]));
+});
+test("host bez otwartego panelu okna pokazuje automatycznie panel pływający (fallback), bez nakładki wymuszającej klik",async () => {
   const przegladarka = await przegladarkaChromium.launch({channel:process.env.EVENTIS_KATEGORIE_PRZEGLADARKA || "msedge",headless:true});
   try {
     const strona = await przegladarka.newPage();
@@ -230,10 +232,14 @@ test("host przywraca preferencję boczną, pokazuje przycisk i respektuje zamkni
     });
     await strona.addScriptTag({path:"shared/host-panelu.js"});
     await strona.waitForFunction(()=>document.querySelector("#esync-tryb-panelu"));
-    asercje.equal(await strona.locator("#esync-root").isVisible(),false);
-    asercje.equal(await strona.locator("#esync-tryb-panelu").isVisible(),true);
+    // Natywny panel jest zamknięty: asystent jest od razu widoczny jako panel pływający z przyciskiem przeniesienia.
+    await strona.waitForFunction(()=>!document.querySelector("#esync-root").hidden);
+    asercje.equal(await strona.locator("#esync-root").isVisible(),true);
+    asercje.equal(await strona.locator("#esync-root").getAttribute("data-tryb-panelu"),"fallback-plywajacy");
+    asercje.equal(await strona.locator("#esync-root #esync-tryb-panelu").isVisible(),true);
+    asercje.equal(await strona.locator("#esync-wymog-panelu").count(),0);
     await strona.evaluate(()=>window.zmienTryb({eventisTrybPanelu:{newValue:"boczny"}},"local"));
-    asercje.equal(await strona.locator("#esync-root").isVisible(),false);
+    asercje.equal(await strona.locator("#esync-root").isVisible(),true);
     const wynik = await strona.evaluate(() => {
       let widok;
       window.obsluga({type:"POBIERZ_WIDOK_PANELU"},{id:"test"},wynik=>widok=wynik);
@@ -253,8 +259,9 @@ test("host przywraca preferencję boczną, pokazuje przycisk i respektuje zamkni
     asercje.equal(wynik.tekst,"rekord kolejki");
     asercje.equal(await strona.locator("#esync-root").isVisible(),false);
     await strona.evaluate(()=>window.obsluga({type:"ZAMKNIETO_PANEL_BOCZNY"},{id:"test"},()=>{}));
-    asercje.equal(await strona.locator("#esync-root").isVisible(),false);
+    asercje.equal(await strona.locator("#esync-root").isVisible(),true);
     asercje.equal(await strona.locator("#esync-tryb-panelu").isVisible(),true);
+    asercje.equal(await strona.locator("#esync-wymog-panelu").count(),0);
     await strona.evaluate(()=>window.obsluga({type:"WYBIERZ_PANEL_PLYWAJACY"},{id:"test"},()=>{}));
     asercje.equal(await strona.locator("#esync-root").isVisible(),true);
     await strona.evaluate(()=>{

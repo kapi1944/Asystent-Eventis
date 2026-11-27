@@ -63,6 +63,7 @@ function utworzWorker(dokument, ckeditor, dodatkowyWidok = {}, wykonajSkrypt = n
     EventisSyncConfig:{ DEFAULT_SETTINGS:{} },
     KlientMostuArkuszaEventis:{},
     NarzedziaOpisowSemper:require("../shared/opisy-semper"),
+    NarzedziaImportuEventisLocal:require("../shared/import-eventis-local"),
     importScripts() {},
     console,
     setTimeout,

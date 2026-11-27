@@ -53,3 +53,6 @@ nav button:focus-visible { outline:2px solid #155f9c; outline-offset:2px; }
 @media(max-width:340px) {
   #esync-root .esync-grid2 { grid-template-columns:minmax(0,1fr); }
 }
+
+/* Chwilowa zmiana karty: treść zostaje, ale jest nieaktywna do czasu nowego widoku. */
+#esync-root.esync-panel-oczekuje { opacity:.55; transition:opacity .15s; }

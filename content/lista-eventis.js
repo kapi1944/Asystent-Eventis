@@ -62,14 +62,11 @@
   }
 
   function wykryjOrganizacje() {
-    const tekst = NARZEDZIA_WYSZUKIWANIA.normalizujTytul(document.body.innerText || "");
-    const znacznikSemper = NARZEDZIA_WYSZUKIWANIA.normalizujTytul(stan.ustawienia.semperAccountMarker || "");
-    const znacznikIist = NARZEDZIA_WYSZUKIWANIA.normalizujTytul(stan.ustawienia.iistAccountMarker || "");
-    if (znacznikIist && tekst.includes(znacznikIist)) return "IIST";
-    if (znacznikSemper && tekst.includes(znacznikSemper)) return "SEMPER";
-    if (/\biist\b/.test(tekst) && !/\bsemper\b/.test(tekst)) return "IIST";
-    if (/\bsemper\b/.test(tekst) && !/\biist\b/.test(tekst)) return "SEMPER";
-    return stan.ustawienia.defaultOrganization || "SEMPER";
+    // Tekst własnego panelu (np. "Zmień link SEMPER") nie może wpływać na rozpoznanie konta.
+    const kopia = document.body.cloneNode(true);
+    kopia.querySelectorAll("#esync-root,.esync-toast,script,style").forEach(element => element.remove());
+    const tekst = `${document.title || ""}\n${kopia.innerText || kopia.textContent || ""}`;
+    return globalThis.NarzedziaOrganizatoraEventis.rozpoznajKontoEventis(tekst,stan.ustawienia);
   }
 
   function dodajKandydata(lista, wartosc) {
@@ -691,6 +688,7 @@
     if (!surowyTekst) return pokazKomunikat("Wklej listę potwierdzonych szkoleń.");
     const rekordy = NARZEDZIA_ARKUSZA.parseManualPaste(surowyTekst);
     if (!rekordy.length) return pokazKomunikat("Nie znaleziono wierszy POTWIERDZONE SZKOLENIE ani ODPOTWIERDZONE.");
+    stan.organizacja = wykryjOrganizacje();
     stan.surowyTekst = surowyTekst;
     stan.bladAnalizy = false;
     stan.komunikat = "";
@@ -808,7 +806,7 @@
     const wymagaDecyzji = !aktualna.selectedCandidate && aktualna.manualStatus !== "SKIPPED" && aktualna.manualStatus !== "CREATE_NEW";
     const opisDecyzji = statusy.ogloszenie.status === "NOT_FOUND" ? "" : `<div class="${statusy.ogloszenie.klasa === "red" ? "esync-danger" : statusy.ogloszenie.klasa === "yellow" ? "esync-warning" : "esync-neutralny"} esync-small">${statusy.ogloszenie.status === "AMBIGUOUS" ? "Wybierz właściwe wydarzenie Eventis." : statusy.ogloszenie.etykieta}</div>`;
     const decyzje = wymagaDecyzji ? `${opisDecyzji}${kandydaci}${recznyUrl}<button class="esync-btn danger" data-utworz-nowe="${esc(klucz)}" style="width:100%;margin-top:5px">Utwórz nowe ogłoszenie</button><button class="esync-btn warn" data-pomin-tytul="${esc(klucz)}" style="width:100%;margin-top:5px">Pomiń ten tytuł</button>` : "";
-    return `<div data-klucz-karty="${esc(klucz)}" class="esync-pozycja-szkolenia esync-kolejka-${wyglad.klasa}"><div class="esync-row esync-wrap esync-statusy-powiazania">${znaczniki}</div><div class="esync-naglowek-szkolenia"><span class="esync-dioda" title="${esc(wyglad.etykieta)}"></span><div><div class="esync-term-main">${esc(pozycja.sourceTitle)}</div></div></div>${wynikTerminow?.bladZrodla ? `<div class="${statusy.zrodlo.klasa === "red" ? "esync-danger" : statusy.zrodlo.klasa === "yellow" ? "esync-warning" : "esync-neutralny"}">${esc(wynikTerminow.bladZrodla)}</div>` : ""}${renderujTerminyPozycji(pozycja)}${oznaczenieKolejki}${problemPrzypisaniaSemper ? recznySemper : ""}${tworzenie}${pominieto}${decyzje}${renderujPreflight(aktualna)}<div class="esync-akcje-karty"><button class="esync-btn" data-preflight-retry="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Sprawdź ponownie</button><button class="esync-btn esync-zmien-przypisanie" data-zmien-mapowanie="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Zmień przypisanie</button></div>${recznySemper && !problemPrzypisaniaSemper ? `<details class="esync-manual-preview"><summary>Zmień link SEMPER</summary>${recznySemper}</details>` : ""}</div>`;
+    return `<div data-klucz-karty="${esc(klucz)}" class="esync-pozycja-szkolenia esync-kolejka-${wyglad.klasa}"><div class="esync-row esync-wrap esync-statusy-powiazania">${znaczniki}</div><div class="esync-naglowek-szkolenia"><span class="esync-dioda" title="${esc(wyglad.etykieta)}"></span><div><div class="esync-term-main">${esc(pozycja.sourceTitle)}</div></div></div>${wynikTerminow?.bladZrodla ? `<div class="${statusy.zrodlo.klasa === "red" ? "esync-danger" : statusy.zrodlo.klasa === "yellow" ? "esync-warning" : "esync-neutralny"}">${esc(wynikTerminow.bladZrodla)}</div>` : ""}${renderujTerminyPozycji(pozycja)}${oznaczenieKolejki}${problemPrzypisaniaSemper ? recznySemper : ""}${tworzenie}${pominieto}${decyzje}<div class="esync-akcje-karty"><button class="esync-btn" data-preflight-retry="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Sprawdź ponownie</button><button class="esync-btn esync-zmien-przypisanie" data-zmien-mapowanie="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Zmień przypisanie</button></div>${renderujPreflight(aktualna)}${recznySemper && !problemPrzypisaniaSemper ? `<details class="esync-manual-preview"><summary>Zmień link SEMPER</summary>${recznySemper}</details>` : ""}</div>`;
   }
 
   function renderujWyniki() {
@@ -827,8 +825,10 @@
     const postep = stan.preflight.trwa ? `<div class="esync-info esync-small">Weryfikacja terminów ${stan.preflight.sprawdzone}/${stan.preflight.lacznie}</div>` : "";
     const plan = finalnyPlanOtwarcia();
     const planOtwarcia = stan.planOtwarcia;
-    const podsumowanieOtwarcia = planOtwarcia ? `<div class="esync-import-summary"><span>Gotowe: <b>${planOtwarcia.gotowe}</b></span><span>Już otwarte: <b>${planOtwarcia.juzOtwarte.length}</b></span><span>Do otwarcia: <b>${planOtwarcia.doOtwarcia.length}</b></span><span>Kompletne: <b>${kompletne.length}</b></span><span>Wymagają uwagi: <b>${wymagajaUwagi}</b></span></div>${planOtwarcia.konflikty.length ? `<div class="esync-warning esync-small">Konflikty mapowań: ${planOtwarcia.konflikty.length}. Ten sam event nie zostanie otwarty drugi raz.</div>` : ""}<button id="esync-otworz-karty" class="esync-btn good" style="width:100%;margin-top:6px" ${planOtwarcia.doOtwarcia.length && !stan.preflight.trwa ? "" : "disabled"}>OTWÓRZ ${planOtwarcia.doOtwarcia.length} KART EVENTIS</button>` : '<div class="esync-small esync-muted">Sprawdzanie już otwartych kart…</div>';
-    return `<div class="esync-card"><div class="esync-section-title"><span>Szkolenia do obsługi</span><span>${stan.rozstrzygniecia.length}</span></div><div class="esync-import-summary"><span>✓ automatycznie: <b>${automatyczne}</b></span><span>★ zapamiętane: <b>${znaneMapowania.length}</b></span><span>⚠ wybór: <b>${wymagajaWyboru}</b></span><span>✕ nie znaleziono: <b>${nieZnaleziono}</b></span></div>${stan.liczbaBledow?`<div class="esync-danger esync-small">Błędne rekordy: ${stan.liczbaBledow}. Nie trafią do kolejki.</div>`:""}${postep}${wierszeSzkolen || '<div class="esync-small esync-muted">Brak szkoleń do obsługi.</div>'}<button id="esync-pomin-kompletne" class="esync-btn" ${kompletne.length && !stan.preflight.trwa ? "" : "disabled"}>Pomiń wszystkie kompletne</button><div class="esync-divider"></div><div class="esync-import-summary"><span>Nierozstrzygnięte: <b>${plan.nierozstrzygniete}</b></span></div>${podsumowanieOtwarcia}</div>`;
+    const podsumowanieOtwarcia = planOtwarcia ? `<div class="esync-import-summary"><span>Gotowe: <b>${planOtwarcia.gotowe}</b></span><span>Już otwarte: <b>${planOtwarcia.juzOtwarte.length}</b></span><span>Do otwarcia: <b>${planOtwarcia.doOtwarcia.length}</b></span><span>Kompletne: <b>${kompletne.length}</b></span><span>Wymagają uwagi: <b>${wymagajaUwagi}</b></span></div>${planOtwarcia.konflikty.length ? `<div class="esync-warning esync-small">Konflikty mapowań: ${planOtwarcia.konflikty.length}. Ten sam event nie zostanie otwarty drugi raz.</div>` : ""}` : '<div class="esync-small esync-muted">Sprawdzanie już otwartych kart…</div>';
+    const przyciskOtwarcia = planOtwarcia ? `<button id="esync-otworz-karty" class="esync-btn good" ${planOtwarcia.doOtwarcia.length && !stan.preflight.trwa ? "" : "disabled"}>OTWÓRZ ${planOtwarcia.doOtwarcia.length} KART EVENTIS</button>` : "";
+    const stopka = `<div class="esync-sticky-footer"><button id="esync-pomin-kompletne" class="esync-btn" ${kompletne.length && !stan.preflight.trwa ? "" : "disabled"}>Pomiń wszystkie kompletne</button>${przyciskOtwarcia}</div>`;
+    return `<div class="esync-card"><div class="esync-section-title"><span>Szkolenia do obsługi</span><span>${stan.rozstrzygniecia.length}</span></div><div class="esync-import-summary"><span>✓ automatycznie: <b>${automatyczne}</b></span><span>★ zapamiętane: <b>${znaneMapowania.length}</b></span><span>⚠ wybór: <b>${wymagajaWyboru}</b></span><span>✕ nie znaleziono: <b>${nieZnaleziono}</b></span></div>${stan.liczbaBledow?`<div class="esync-danger esync-small">Błędne rekordy: ${stan.liczbaBledow}. Nie trafią do kolejki.</div>`:""}${postep}${wierszeSzkolen || '<div class="esync-small esync-muted">Brak szkoleń do obsługi.</div>'}<div class="esync-divider"></div><div class="esync-import-summary"><span>Nierozstrzygnięte: <b>${plan.nierozstrzygniete}</b></span></div>${podsumowanieOtwarcia}${stopka}</div>`;
   }
 
   function renderujSeryjnaKolejke() {

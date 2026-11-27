@@ -54,7 +54,7 @@ async function odswiezListeBlokad() {
   const lista = $("oczekujacaOperacja");
   const poprzedniWybor = lista.value;
   lista.replaceChildren();
-  const opisyStatusow = {CLAIMED:"wypełnianie formularza",WAITING_FOR_SAVE:"oczekiwanie na zapis",SAVE_SUBMITTED:"zapis bez potwierdzenia"};
+  const opisyStatusow = {CLAIMED:"wypełnianie formularza (krótka dzierżawa)",WAITING_FOR_SAVE:"formularz wypełniony, niezapisany",SAVE_SUBMITTED:"zapis wysłany — do weryfikacji po otwarciu ogłoszenia"};
   for (const [klucz,operacja] of Object.entries(pendingOperations)) {
     const opcja = document.createElement("option");
     opcja.value = klucz;
@@ -65,7 +65,7 @@ async function odswiezListeBlokad() {
   if (!lista.options.length) {
     const opcja = document.createElement("option");
     opcja.value = "";
-    opcja.textContent = "Brak oczekujących operacji";
+    opcja.textContent = "Brak oczekujących prób";
     lista.appendChild(opcja);
   } else if (pendingOperations[poprzedniWybor]) lista.value = poprzedniWybor;
   $("zwolnijBlokadeBtn").disabled = !lista.value;
@@ -81,8 +81,8 @@ $("zwolnijBlokadeBtn").addEventListener("click",async()=>{
   przycisk.disabled = true;
   try {
     const wynik = await chrome.runtime.sendMessage({type:"RELEASE_PENDING_OPERATION",klucz:opcja.value,identyfikatorOperacji:opcja.dataset.identyfikatorOperacji});
-    if (!wynik?.ok) throw new Error(wynik?.message || "Nie udało się zwolnić blokady.");
-    status.textContent = "Blokada zwolniona. Odśwież kartę ogłoszenia Eventis i sprawdź terminy przed zapisem.";
+    if (!wynik?.ok) throw new Error(wynik?.message || "Nie udało się anulować próby.");
+    status.textContent = "Próba anulowana. Otwórz lub odśwież kartę ogłoszenia — rozszerzenie odczyta zapisane terminy i uzupełni tylko brakujące.";
     status.classList.remove("error");
   } catch (blad) {
     status.textContent = blad.message;

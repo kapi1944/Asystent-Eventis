@@ -31,6 +31,7 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
     await strona.addScriptTag({content:`
       const MODE = ${JSON.stringify(tryb)};
       const PAGE_LOAD_ID = "strona-testowa";
+      const PAGE_LOADED_AT = Date.now();
       const VERSION = "test";
       const REGIONS = {Warszawa:7,Kraków:6,Gdańsk:11,Zakopane:6};
       const NARZEDZIA_WYSZUKIWANIA = NarzedziaWyszukiwaniaEventis;
@@ -65,7 +66,21 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
         tabId:17,settings:{},zapis:{saveState:"IDLE"},source:{url:"https://www.szkolenia-semper.pl/component/trainings/details/szkolenie,123.html"},
         sourceTerms:[],missingTerms:[],eventisImportQueue:[],zapisaneTerminyEventis:[],przypisaneRecznieBiezacejKarty:[],mappingVerifiedThisSession:true};
       const chrome = {runtime:{sendMessage:async wiadomosc => {
-        if (wiadomosc.type === "CLAIM_PENDING_OPERATION") return NARZEDZIA_OPERACJI.uzyskajClaimOperacji({pobierz:async()=>magazyn.pendingOperations,zapisz:async dane=>{magazyn.pendingOperations=dane;}},wiadomosc.operation);
+        const kartaTestowa = async () => ({istnieje:true,url:location.href});
+        if (wiadomosc.type === "CLAIM_PENDING_OPERATION") return NARZEDZIA_OPERACJI.uzyskajClaimOperacji({pobierz:async()=>magazyn.pendingOperations,zapisz:async dane=>{magazyn.pendingOperations=dane;},sprawdzKarte:kartaTestowa},{...wiadomosc.operation,tabId:state.tabId,heartbeatAt:new Date().toISOString()});
+        if (wiadomosc.type === "SPRAWDZ_OPERACJE_STRONY") {
+          const nowa = {organization:wiadomosc.organization,eventisIdResolved:wiadomosc.eventisId,queueItemIds:wiadomosc.queueItemIds,tabId:state.tabId,createdPageLoadId:wiadomosc.pageLoadId,operationScopeKey:wiadomosc.operationScopeKey};
+          const operacje = [];
+          for (const [klucz,operacja] of NARZEDZIA_OPERACJI.znajdzKolidujaceOperacje(magazyn.pendingOperations,nowa))
+            operacje.push({klucz,operacja,...NARZEDZIA_OPERACJI.ocenIstniejacaOperacje(operacja,nowa,{kartaWlasciciela:await kartaTestowa()})});
+          return {ok:true,operacje};
+        }
+        if (wiadomosc.type === "ROZLICZ_OPERACJE") {
+          const {wynik,dane} = NARZEDZIA_OPERACJI.rozliczOperacjeWMagazynie(magazyn,wiadomosc,NARZEDZIA_KOLEJKI);
+          if (dane) Object.assign(magazyn,dane);
+          return wynik;
+        }
+        if (["HEARTBEAT_PENDING_OPERATION","OZNACZ_WYSLANIE_ZAPISU","ZWOLNIJ_CLAIM"].includes(wiadomosc.type)) return {ok:true};
         throw Error("Nieoczekiwana wiadomość: " + wiadomosc.type);
       }}};
       const zapiszElementyKolejki = async zmiany => {

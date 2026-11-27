@@ -1,4 +1,5 @@
 importScripts("shared/config.js","shared/wyszukiwanie.js","shared/terminy.js","shared/opisy-semper.js","shared/arkusz.js","shared/kolejka-eventis.js","shared/operacje-eventis.js","shared/otwieranie-wydarzen-eventis.js","background/sheet-bridge-client.js");
+importScripts("shared/import-eventis-local.js");
 
 const DEFAULT_SETTINGS = globalThis.EventisSyncConfig.DEFAULT_SETTINGS;
 const KLIENT_MOSTU_ARKUSZA = globalThis.KlientMostuArkuszaEventis;
@@ -14,12 +15,15 @@ function czyKartaPaneluEventis(adres) {
 }
 
 const kontrolerPanelu = (() => {
-  const konfiguracje = new Map();
-  const operacje = new Map();
-  const zlecenia = new Map();
-  const stany = new Map();
+  // Model jednego panelu bocznego na okno (Chrome/Edge): globalne opcje sidePanel, bez nadpisań per karta.
+  // Sprawdzone w Chromium: wyłączenie panelu dla jednej karty (setOptions({tabId,enabled:false})) zamyka cały
+  // panel okna, a nadpisanie per karta tworzy osobną, zamkniętą instancję. Dlatego panel okna pozostaje
+  // otwarty na wszystkich kartach, a na obcych domenach pokazuje wyłącznie neutralny stan bez danych i akcji.
+  const SCIEZKA_PANELU = "sidepanel.html";
+  const stanyOkien = new Map();
   const porty = new Map();
   const rewizje = new Map();
+  const akcje = new Map();
   let oczekujePowiadomienie = false;
   let zmianaKontekstu = false;
 
@@ -40,41 +44,26 @@ const kontrolerPanelu = (() => {
     }).catch(blad => console.debug("Powiadomienie panelu",blad));
   }
 
-  function ustawStan(identyfikator, stan) {
-    if (!Number.isInteger(identyfikator) || stany.get(identyfikator) === stan) return;
-    stany.set(identyfikator,stan);
+  function ustawStanOkna(identyfikatorOkna, stan) {
+    if (!Number.isInteger(identyfikatorOkna) || identyfikatorOkna < 0 || stanyOkien.get(identyfikatorOkna) === stan) return;
+    stanyOkien.set(identyfikatorOkna,stan);
     powiadom();
   }
 
+  function stanOkna(identyfikatorOkna) {
+    if (typeof chrome.sidePanel?.open !== "function") return "UNAVAILABLE";
+    return stanyOkien.get(identyfikatorOkna) || "CLOSED";
+  }
+
   function aktualizuj(identyfikator) {
+    // Jedyna konfiguracja per karta to dostępność ikony rozszerzenia; panel okna nie jest wyłączany.
     if (!Number.isInteger(identyfikator)) return;
-    const zlecenie = {};
-    zlecenia.set(identyfikator,zlecenie);
-    const operacja = (operacje.get(identyfikator) || Promise.resolve()).catch(() => {}).then(async () => {
-      if (zlecenia.get(identyfikator) !== zlecenie) return;
+    const operacja = (akcje.get(identyfikator) || Promise.resolve()).catch(() => {}).then(async () => {
       const karta = await chrome.tabs.get(identyfikator);
-      if (zlecenia.get(identyfikator) !== zlecenie) return;
-      const dostepny = czyKartaPaneluEventis(karta.url);
-      if (konfiguracje.get(identyfikator) === dostepny) return;
-      if (chrome.sidePanel?.setOptions) {
-        const sciezka = `sidepanel.html?karta=${identyfikator}`;
-        const opcje = await chrome.sidePanel.getOptions?.({tabId:identyfikator});
-        if (zlecenia.get(identyfikator) !== zlecenie) return;
-        if (opcje?.enabled !== dostepny || (dostepny && opcje?.path !== sciezka)) {
-          await chrome.sidePanel.setOptions({tabId:identyfikator,path:sciezka,enabled:dostepny});
-        }
-      }
-      if (zlecenia.get(identyfikator) !== zlecenie) return;
-      await chrome.action?.[dostepny ? "enable" : "disable"]?.(identyfikator);
-      if (zlecenia.get(identyfikator) !== zlecenie) return;
-      konfiguracje.set(identyfikator,dostepny);
-      if (!dostepny) ustawStan(identyfikator,"UNAVAILABLE");
-      else if (stany.get(identyfikator) === "UNAVAILABLE") ustawStan(identyfikator,"CLOSED");
-    }).catch(blad => {
-      konfiguracje.delete(identyfikator);
-      console.debug("Dostępność panelu bocznego",blad);
-    }).finally(() => { if (operacje.get(identyfikator) === operacja) operacje.delete(identyfikator); });
-    operacje.set(identyfikator,operacja);
+      await chrome.action?.[czyKartaPaneluEventis(karta.url) ? "enable" : "disable"]?.(identyfikator);
+    }).catch(blad => console.debug("Dostępność akcji panelu",blad))
+      .finally(() => { if (akcje.get(identyfikator) === operacja) akcje.delete(identyfikator); });
+    akcje.set(identyfikator,operacja);
     return operacja;
   }
 
@@ -87,34 +76,29 @@ const kontrolerPanelu = (() => {
   chrome.tabs.onUpdated?.addListener((identyfikator,zmiany,karta) => {
     if (zmiany.url !== undefined || zmiany.status === "loading" || zmiany.status === "complete") {
       if (karta?.active !== false) zmienKontekst();
-      aktualizuj(identyfikator);
+      if (zmiany.url !== undefined || zmiany.status === "loading") aktualizuj(identyfikator);
     }
   });
-  chrome.tabs.onRemoved?.addListener(identyfikator => {
-    zlecenia.delete(identyfikator);
-    konfiguracje.delete(identyfikator);
-    stany.delete(identyfikator);
-    zmienKontekst();
-  });
-  chrome.windows?.onFocusChanged?.addListener(() => {
-    zmienKontekst();
-    chrome.tabs.query({active:true}).then(karty => karty.forEach(karta => aktualizuj(karta.id))).catch(() => {});
-  });
-  chrome.sidePanel?.onOpened?.addListener(dane => ustawStan(dane.tabId,"OPEN"));
-  chrome.sidePanel?.onClosed?.addListener(dane => ustawStan(dane.tabId,"CLOSED"));
+  chrome.tabs.onRemoved?.addListener(identyfikator => { akcje.delete(identyfikator); zmienKontekst(); });
+  chrome.windows?.onFocusChanged?.addListener(() => zmienKontekst());
+  chrome.windows?.onRemoved?.addListener(identyfikatorOkna => { stanyOkien.delete(identyfikatorOkna); rewizje.delete(identyfikatorOkna); });
+  chrome.sidePanel?.onOpened?.addListener(dane => ustawStanOkna(dane.windowId,"OPEN"));
+  chrome.sidePanel?.onClosed?.addListener(dane => ustawStanOkna(dane.windowId,"CLOSED"));
   chrome.runtime.onConnect?.addListener(port => {
     if (port.name !== "panel-boczny" || !czyNadawcaPanelu(port.sender)) return;
     porty.set(port,null);
     port.onMessage.addListener(wiadomosc => {
-      const identyfikator = wiadomosc?.identyfikatorKarty;
-      if (!Number.isInteger(identyfikator)) return;
-      porty.set(port,identyfikator);
-      ustawStan(identyfikator,wiadomosc.widoczny ? "OPEN" : "CLOSED");
+      const identyfikatorOkna = wiadomosc?.identyfikatorOkna;
+      if (!Number.isInteger(identyfikatorOkna)) return;
+      porty.set(port,identyfikatorOkna);
+      // Panel okna jest otwarty, dopóki istnieje jego dokument (port). visibilityState=hidden oznacza jedynie
+      // zminimalizowane lub zasłonięte okno — nie wolno wtedy przełączać kart na panel pływający.
+      ustawStanOkna(identyfikatorOkna,"OPEN");
     });
     port.onDisconnect.addListener(() => {
-      const identyfikator = porty.get(port);
+      const identyfikatorOkna = porty.get(port);
       porty.delete(port);
-      if (![...porty.values()].includes(identyfikator)) ustawStan(identyfikator,"CLOSED");
+      if (identyfikatorOkna != null && ![...porty.values()].includes(identyfikatorOkna)) ustawStanOkna(identyfikatorOkna,"CLOSED");
     });
   });
 
@@ -122,7 +106,7 @@ const kontrolerPanelu = (() => {
     await chrome.action?.disable?.();
     if (chrome.sidePanel?.setOptions) {
       const domyslne = await chrome.sidePanel.getOptions?.({});
-      if (domyslne?.enabled !== false) await chrome.sidePanel.setOptions({enabled:false});
+      if (domyslne?.enabled !== true || domyslne?.path !== SCIEZKA_PANELU) await chrome.sidePanel.setOptions({path:SCIEZKA_PANELU,enabled:true});
     }
     const karty = await chrome.tabs.query({});
     await Promise.all(karty.map(karta => aktualizuj(karta.id)));
@@ -130,13 +114,14 @@ const kontrolerPanelu = (() => {
     if (ustawienia && ustawienia.eventisTrybPanelu === undefined) await chrome.storage.local.set({eventisTrybPanelu:"boczny"});
   })().catch(blad => console.warn("Inicjalizacja panelu",blad));
 
-  return {aktualizuj,inicjalizacja,ustawStan,
-    odswiezWidok:identyfikator => {
-      for (const [port,karta] of porty) {
-        if (karta === identyfikator) { try { port.postMessage({type:"ZMIANA_WIDOKU_PANELU"}); } catch {} }
+  return {aktualizuj,inicjalizacja,ustawStanOkna,stanOkna,SCIEZKA_PANELU,
+    odswiezWidok:identyfikatorOkna => {
+      for (const [port,okno] of porty) {
+        if (okno === identyfikatorOkna) { try { port.postMessage({type:"ZMIANA_WIDOKU_PANELU"}); } catch {} }
       }
     },
-    stan:identyfikator => typeof chrome.sidePanel?.open !== "function" ? "UNAVAILABLE" : stany.get(identyfikator) || "CLOSED",
+    // Zgodność ze starszymi wywołaniami: stan karty to stan panelu jej okna.
+    stan:identyfikatorOkna => stanOkna(identyfikatorOkna),
     rewizja:identyfikator => { if (!rewizje.has(identyfikator)) rewizje.set(identyfikator,0); return rewizje.get(identyfikator); }
   };
 })();
@@ -146,9 +131,10 @@ function czyNadawcaPanelu(nadawca) {
 }
 
 async function otworzPanel(karta) {
-  // Wywołanie API przed pierwszym await zachowuje gest użytkownika.
-  await chrome.sidePanel.open({tabId:karta.id});
-  kontrolerPanelu.ustawStan(karta.id,"OPEN");
+  // Wywołanie API przed pierwszym await zachowuje gest użytkownika. Panel okna pozostaje
+  // otwarty przy przechodzeniu między kartami, więc gest jest potrzebny raz na okno.
+  await chrome.sidePanel.open({windowId:karta.windowId});
+  kontrolerPanelu.ustawStanOkna(karta.windowId,"OPEN");
   await chrome.storage.local.set({eventisTrybPanelu:"boczny"});
 }
 
@@ -169,26 +155,129 @@ async function wykonajClaimSeryjnie(kluczClaimu, akcja) {
   }
 }
 
-async function usunOsieroconeOperacje() {
-  const operacje = (await chrome.storage.local.get(["pendingOperations"])).pendingOperations || {};
-  let zmieniono = false;
-  for (const [klucz,wpis] of Object.entries(operacje)) {
-    const przeterminowana = !Number.isFinite(Date.parse(wpis.updatedAt || wpis.filledAt || wpis.createdAt))
-      || Date.now() - Date.parse(wpis.updatedAt || wpis.filledAt || wpis.createdAt) > 2 * 60 * 60 * 1000;
-    let kartaIstnieje = Boolean(wpis.tabId);
-    if (kartaIstnieje) {
-      try { await chrome.tabs.get(wpis.tabId); } catch (_) { kartaIstnieje = false; }
-    }
-    if (przeterminowana || !kartaIstnieje) { delete operacje[klucz]; zmieniono = true; }
+async function zapiszScalenieKolejki(kolejka, zmiany) {
+  const wynik = NARZEDZIA_KOLEJKI.scalElementyKolejki(kolejka, zmiany);
+  await chrome.storage.local.set({eventisImportQueue:wynik,eventisQueueSchemaVersion:2});
+  return wynik;
+}
+
+async function obsluzImportEventisLocal(wiadomosc, nadawca) {
+  const narzedzia = globalThis.NarzedziaImportuEventisLocal;
+  if (nadawca.id !== chrome.runtime.id || nadawca.frameId !== 0 || nadawca.origin !== narzedzia.adresZrodla
+    || !Number.isInteger(nadawca.tab?.id) || !narzedzia.czyAdresImportu(nadawca.tab.url) || !narzedzia.czyAdresImportu(nadawca.url)) {
+    throw new Error("Nieprawidłowy nadawca importu Eventis Local.");
   }
-  if (zmieniono) {
+  const zapis = wiadomosc.type === "MERGE_QUEUE_ITEMS";
+  const dozwolonePola = zapis ? ["type", "zrodlo", "wiersze"] : ["type", "wiersze"];
+  if (Object.keys(wiadomosc).some(pole => !dozwolonePola.includes(pole)) || !Array.isArray(wiadomosc.wiersze)
+    || !wiadomosc.wiersze.length || wiadomosc.wiersze.length > narzedzia.limitImportu) {
+    throw new Error("Nieprawidłowa lista terminów Eventis Local.");
+  }
+  async function przygotuj() {
+    const {eventisImportQueue, pendingOperations} = await chrome.storage.local.get(["eventisImportQueue", "pendingOperations"]);
+    const kolejka = Array.isArray(eventisImportQueue) ? eventisImportQueue : [];
+    const {elementy, indeksyNowych, duplikaty, odrzucone} = narzedzia.przygotujImport(wiadomosc.wiersze, kolejka, pendingOperations);
+    if (zapis && elementy.length) await zapiszScalenieKolejki(kolejka, elementy);
+    return zapis ? {ok:true,dodane:elementy.length,duplikaty,odrzucone} : {ok:true,indeksyNowych,duplikaty,odrzucone};
+  }
+  if (!zapis) return przygotuj();
+  return wykonajClaimSeryjnie("pendingOperations", () => wykonajClaimSeryjnie("eventisImportQueue", przygotuj));
+}
+
+async function sprawdzKarteWlasciciela(identyfikator) {
+  if (!Number.isInteger(identyfikator)) return {istnieje:false,url:""};
+  try {
+    const karta = await chrome.tabs.get(identyfikator);
+    return {istnieje:true,url:karta.url || karta.pendingUrl || ""};
+  } catch (_) { return {istnieje:false,url:""}; }
+}
+
+function logOperacji(etap, dane) {
+  console.info("Eventis operacja:",etap,dane);
+}
+
+async function dopiszDziennikOperacji(operacja, wynik) {
+  const NARZEDZIA_OPERACJI = globalThis.NarzedziaOperacjiEventis;
+  const {eventisOperationJournal = []} = await chrome.storage.local.get(["eventisOperationJournal"]);
+  await chrome.storage.local.set({eventisOperationJournal:NARZEDZIA_OPERACJI.dopiszDoDziennika(eventisOperationJournal,NARZEDZIA_OPERACJI.utworzWpisDziennika(operacja,wynik))});
+}
+
+async function usunOsieroconeOperacje() {
+  // Samonaprawa bez 2-godzinnego czekania: wygasła dzierżawa wypełniania i porzucony niezapisany formularz
+  // znikają od razu; wysłany zapis zostaje do odczytu terminów Eventis (lub wygasa po 2 h jako „sprawdź”).
+  const NARZEDZIA_OPERACJI = globalThis.NarzedziaOperacjiEventis;
+  const operacje = (await chrome.storage.local.get(["pendingOperations"])).pendingOperations || {};
+  const usuniete = [];
+  const teraz = Date.now();
+  for (const [klucz,wpis] of Object.entries(operacje)) {
+    const aktywnosc = NARZEDZIA_OPERACJI.czasAktywnosci(wpis);
+    const przeterminowana = !Number.isFinite(aktywnosc) || teraz - aktywnosc > 2 * 60 * 60 * 1000;
+    const karta = await sprawdzKarteWlasciciela(wpis.tabId);
+    const idKarty = (() => { try { return new URL(karta.url).pathname.match(/^\/event\/(?:edit\/(\d+)|add)/i); } catch (_) { return null; } })();
+    const idOperacji = String(wpis.eventisIdResolved || wpis.eventisIdAtStart || wpis.eventisId || "");
+    const naFormularzu = !!idKarty && (idKarty[1] ? idKarty[1] === idOperacji : String(wpis.operationScopeKey || "").includes("|add:") || !idOperacji);
+    let przyczyna = "";
+    if (przeterminowana) przyczyna = "EXPIRED";
+    else if (wpis.status === "CLAIMED" && teraz - aktywnosc >= NARZEDZIA_OPERACJI.CZAS_DZIERZAWY) przyczyna = "LEASE_EXPIRED";
+    else if (wpis.status === "CLAIMED" && !karta.istnieje) przyczyna = "TAB_CLOSED_DURING_FILL";
+    else if (wpis.status === "WAITING_FOR_SAVE" && (!karta.istnieje || !naFormularzu)) przyczyna = "FORM_ABANDONED";
+    if (przyczyna) { usuniete.push({klucz,wpis,przyczyna}); delete operacje[klucz]; }
+  }
+  if (usuniete.length) {
     await chrome.storage.local.set({pendingOperations:operacje});
     await wykonajClaimSeryjnie("eventisImportQueue",async () => {
-      const {eventisImportQueue = []} = await chrome.storage.local.get(["eventisImportQueue"]);
+      let {eventisImportQueue = []} = await chrome.storage.local.get(["eventisImportQueue"]);
+      for (const {wpis,przyczyna} of usuniete) {
+        // Niezapisany formularz nie dowodzi zapisu: pozycje wracają do ponowienia brakujących (DOM wykrywa już zapisane).
+        if (przyczyna === "FORM_ABANDONED") eventisImportQueue = NARZEDZIA_KOLEJKI.rozliczElementyOperacji(eventisImportQueue,wpis,
+          NARZEDZIA_KOLEJKI.STATUSY_KOLEJKI_EVENTIS.OCZEKUJE,"Poprzedni formularz zamknięto bez potwierdzonego zapisu. Brakujące terminy można bezpiecznie ponowić.");
+      }
       await chrome.storage.local.set({eventisImportQueue:NARZEDZIA_KOLEJKI.reconcileQueueState(eventisImportQueue,operacje)});
     });
+    for (const {wpis,przyczyna} of usuniete) {
+      logOperacji("wygaszono",{operationId:wpis.operationId,status:wpis.status,przyczyna});
+      await dopiszDziennikOperacji(wpis,{outcome:przyczyna === "EXPIRED" ? "EXPIRED_UNVERIFIED" : "ABANDONED",reason:przyczyna});
+    }
   }
   return operacje;
+}
+
+async function ocenOperacjeStrony(nadawca, wiadomosc) {
+  const NARZEDZIA_OPERACJI = globalThis.NarzedziaOperacjiEventis;
+  const operacje = await usunOsieroconeOperacje();
+  const nowa = {organization:wiadomosc.organization,eventisIdResolved:wiadomosc.eventisId,queueItemIds:wiadomosc.queueItemIds || [],
+    tabId:nadawca.tab?.id ?? null,createdPageLoadId:wiadomosc.pageLoadId,operationScopeKey:wiadomosc.operationScopeKey || ""};
+  const wyniki = [];
+  for (const [klucz,wpis] of NARZEDZIA_OPERACJI.znajdzKolidujaceOperacje(operacje,nowa)) {
+    const kartaWlasciciela = await sprawdzKarteWlasciciela(wpis.tabId);
+    wyniki.push({klucz,operacja:wpis,...NARZEDZIA_OPERACJI.ocenIstniejacaOperacje(wpis,nowa,{kartaWlasciciela})});
+  }
+  return {ok:true,operacje:wyniki};
+}
+
+async function rozliczOperacje(nadawca, wiadomosc) {
+  return wykonajClaimSeryjnie("pendingOperations",() => wykonajClaimSeryjnie("eventisImportQueue",async () => {
+    const dane = await chrome.storage.local.get(["pendingOperations","eventisImportQueue","sheetOutbox"]);
+    const {wynik,operacja,dane:noweDane} = globalThis.NarzedziaOperacjiEventis.rozliczOperacjeWMagazynie(dane,wiadomosc,NARZEDZIA_KOLEJKI);
+    if (!noweDane) return wynik;
+    await chrome.storage.local.set(noweDane);
+    await dopiszDziennikOperacji(operacja,wynik);
+    logOperacji("rozliczono",{operationId:operacja.operationId,outcome:wynik.outcome,zapisane:wynik.savedTerms,brakujace:wynik.missingTerms,kartaRozliczajaca:nadawca.tab?.id});
+    return wynik;
+  }));
+}
+
+async function zmienOperacje(klucz, identyfikatorOperacji, zmiana) {
+  return wykonajClaimSeryjnie("pendingOperations",async () => {
+    const {pendingOperations = {}} = await chrome.storage.local.get(["pendingOperations"]);
+    const operacja = pendingOperations[klucz];
+    if (!operacja || (operacja.operationId || operacja.id) !== identyfikatorOperacji) return {ok:false,brak:true};
+    const nowa = zmiana(operacja);
+    if (nowa === undefined) return {ok:true,bezZmian:true};
+    if (nowa === null) delete pendingOperations[klucz]; else pendingOperations[klucz] = nowa;
+    await chrome.storage.local.set({pendingOperations});
+    return {ok:true,operacja:nowa};
+  });
 }
 
 async function wykonajAkcjeMostuArkusza(akcja) {
@@ -216,15 +305,15 @@ async function zwolnijBlokadeOperacji(klucz, identyfikatorOperacji) {
     if (!identyfikatorOperacji || (operacja.operationId || operacja.id) !== identyfikatorOperacji) {
       return {ok:false,message:"Operacja zmieniła się. Odśwież listę blokad i wybierz ją ponownie."};
     }
-    const wiek = Date.now() - Date.parse(operacja.saveRequestedAt || operacja.updatedAt || operacja.createdAt);
-    if ((operacja.status === "CLAIMED" && wiek < 120000)
-      || (operacja.status === "SAVE_SUBMITTED" && wiek < globalThis.NarzedziaOperacjiEventis.CZAS_OCZEKIWANIA_ZAPISU)) {
-      return {ok:false,message:"Trwa wypełnianie lub zapis formularza. Poczekaj na zakończenie i odśwież listę blokad."};
-    }
+    // Anulowanie działa zawsze, bez okresu karencji. Karta właściciela dostaje sygnał przerwania mutacji DOM;
+    // pozycje kolejki NIE są oznaczane jako zakończone — wymagają sprawdzenia zapisu i ponowienia brakujących.
+    if (Number.isInteger(operacja.tabId)) chrome.tabs.sendMessage(operacja.tabId,{type:"OPERACJA_ANULOWANA",operationId:identyfikatorOperacji}).catch(() => {});
     const kolejka = NARZEDZIA_KOLEJKI.rozliczElementyOperacji(eventisImportQueue,operacja,
-      NARZEDZIA_KOLEJKI.STATUSY_KOLEJKI_EVENTIS.WYMAGA_UWAGI,"Zwolniono blokadę w ustawieniach. Sprawdź terminy w Eventis przed ponowieniem.");
+      NARZEDZIA_KOLEJKI.STATUSY_KOLEJKI_EVENTIS.WYMAGA_UWAGI,"Anulowano próbę. Sprawdź zapis w Eventis i ponów brakujące terminy.");
     delete pendingOperations[klucz];
     await chrome.storage.local.set({pendingOperations,eventisImportQueue:kolejka});
+    await dopiszDziennikOperacji(operacja,{outcome:"CANCELLED",reason:"USER_RELEASE"});
+    logOperacji("anulowano",{operationId:identyfikatorOperacji,status:operacja.status});
     return {ok:true};
   }));
 }
@@ -431,6 +520,30 @@ async function setRichFieldInMainWorld(tabId, name, html, identyfikatorElementu,
             powiadom(true);
             element?.blur?.();
           }
+          // Walidacja formularza reaguje dopiero na prawdziwe pisanie (zdarzenia zaufane),
+          // więc dodatkowo wpisujemy i kasujemy spację przez execCommand jak z klawiatury.
+          const doc = element?.ownerDocument;
+          if (doc && element?.isContentEditable && typeof doc.execCommand === "function") {
+            try {
+              element.focus();
+              const zakres = doc.createRange();
+              zakres.selectNodeContents(element);
+              zakres.collapse(false);
+              const zaznaczenie = doc.defaultView.getSelection();
+              zaznaczenie.removeAllRanges();
+              zaznaczenie.addRange(zakres);
+              doc.execCommand("insertText",false," ");
+              await new Promise(rozwiaz => setTimeout(rozwiaz,80));
+              doc.execCommand("delete");
+              await new Promise(rozwiaz => setTimeout(rozwiaz,80));
+              if (odczytaj() !== tresc) await ustaw(tresc);
+              synchronizuj();
+            } catch (_) {
+              // Prawdziwe pisanie jest dodatkiem; wynik i tak weryfikujemy niżej.
+            } finally {
+              element.blur?.();
+            }
+          }
         }
         if (odczytaj() !== tresc || (field && field.value !== tresc)) {
           throw new Error("Model edytora i pole źródłowe nie zachowały tej samej treści po edycji.");
@@ -583,9 +696,19 @@ async function setRichFieldInMainWorld(tabId, name, html, identyfikatorElementu,
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
+    if (message?.type === "PODGLAD_IMPORTU_EVENTIS_LOCAL" || (message?.type === "MERGE_QUEUE_ITEMS" && message.zrodlo === "EVENTIS_LOCAL")) {
+      sendResponse(await obsluzImportEventisLocal(message, sender));
+      return;
+    }
+    if (sender.origin === globalThis.NarzedziaImportuEventisLocal.adresZrodla
+      || [sender.url, sender.tab?.url].some(globalThis.NarzedziaImportuEventisLocal.czyAdresImportu)) {
+      throw new Error("Nieobsługiwana akcja Eventis Local.");
+    }
     switch (message?.type) {
-      case "ZMIANA_WIDOKU_PANELU": {
-        if (czyKartaPaneluEventis(sender.tab?.url)) kontrolerPanelu.odswiezWidok(sender.tab.id);
+      case "ZMIANA_WIDOKU_PANELU":
+      case "GOTOWY_KONTEKST_PANELU": {
+        // Content script zgłasza gotowość (pierwsze załadowanie) lub zmianę widoku: panel okna odświeża się bez ponawiania w ciemno.
+        if (czyKartaPaneluEventis(sender.tab?.url) && sender.tab?.active !== false) kontrolerPanelu.odswiezWidok(sender.tab.windowId);
         sendResponse({ok:true});
         break;
       }
@@ -593,7 +716,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!sender.tab?.id) throw new Error("Brak karty panelu.");
         const okno = await chrome.windows.getLastFocused();
         const [karta] = await chrome.tabs.query({active:true,windowId:okno.id});
-        sendResponse({ok:true,aktywny:!!okno.focused && karta?.id === sender.tab.id && czyKartaPaneluEventis(karta.url),stan:czyKartaPaneluEventis(karta?.url) ? kontrolerPanelu.stan(sender.tab.id) : "UNAVAILABLE"});
+        const aktywny = !!okno.focused && karta?.id === sender.tab.id && czyKartaPaneluEventis(karta.url);
+        sendResponse({ok:true,aktywny,stan:czyKartaPaneluEventis(sender.tab.url) ? kontrolerPanelu.stanOkna(sender.tab.windowId) : "UNAVAILABLE"});
         break;
       }
       case "CZY_PANEL_BOCZNY": {
@@ -609,19 +733,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       case "PRZEKAZ_DO_PANELU": {
         if (!czyNadawcaPanelu(sender)) throw new Error("Nieprawidłowy nadawca panelu.");
+        const odmowa = (kod, error) => sendResponse({ok:false,kod,error});
         const rewizja = kontrolerPanelu.rewizja(message.identyfikatorOkna);
-        const [karta] = await chrome.tabs.query(message.identyfikatorOkna ? {active:true,windowId:message.identyfikatorOkna} : {active:true,lastFocusedWindow:true});
-        if (!karta?.id || !czyKartaPaneluEventis(karta.url)) throw new Error("Otwórz aktywną kartę listy lub edycji Eventis.");
-        const przypisanaKarta = Number(new URL(sender.url).searchParams.get("karta")) || null;
-        if ((przypisanaKarta !== null && przypisanaKarta !== karta.id) || (message.identyfikatorKarty != null && message.identyfikatorKarty !== karta.id)) throw new Error("Aktywna karta zmieniła się. Odśwież panel.");
+        const [karta] = await chrome.tabs.query(Number.isInteger(message.identyfikatorOkna) ? {active:true,windowId:message.identyfikatorOkna} : {active:true,lastFocusedWindow:true});
+        if (!karta?.id || !czyKartaPaneluEventis(karta.url)) { odmowa("NIE_EVENTIS","Asystent Eventis jest nieaktywny na tej stronie. Przejdź do karty eventis.pl."); break; }
         if (!["POBIERZ_WIDOK_PANELU","AKCJA_PANELU","WYBIERZ_PANEL_PLYWAJACY"].includes(message.wiadomosc?.type)) throw new Error("Nieobsługiwany komunikat panelu.");
-        if (message.wiadomosc.type !== "POBIERZ_WIDOK_PANELU" && !Number.isInteger(message.identyfikatorKarty)) throw new Error("Brak kontekstu akcji panelu.");
-        if (rewizja !== kontrolerPanelu.rewizja(message.identyfikatorOkna)) throw new Error("Kontekst panelu zmienił się.");
+        // Akcje muszą trafić dokładnie do karty, dla której panel pokazał widok; odczyt widoku podąża za aktywną kartą.
+        if (message.wiadomosc.type !== "POBIERZ_WIDOK_PANELU" && (!Number.isInteger(message.identyfikatorKarty) || message.identyfikatorKarty !== karta.id)) {
+          odmowa("KONTEKST_ZMIENIONY","Aktywna karta zmieniła się. Panel odświeża widok."); break;
+        }
+        if (rewizja !== kontrolerPanelu.rewizja(message.identyfikatorOkna)) { odmowa("KONTEKST_ZMIENIONY","Kontekst panelu zmienił się."); break; }
+        if (karta.status === "loading" && message.wiadomosc.type !== "POBIERZ_WIDOK_PANELU") { odmowa("KARTA_NIEGOTOWA","Karta Eventis jeszcze się ładuje."); break; }
         const wiadomosc = message.wiadomosc.type === "POBIERZ_WIDOK_PANELU"
-          ? {...message.wiadomosc,stan:kontrolerPanelu.stan(karta.id)} : message.wiadomosc;
-        const wynik = await chrome.tabs.sendMessage(karta.id,wiadomosc);
-        const [aktualna] = await chrome.tabs.query({active:true,windowId:karta.windowId || message.identyfikatorOkna});
-        if (rewizja !== kontrolerPanelu.rewizja(message.identyfikatorOkna) || aktualna?.id !== karta.id || aktualna.url !== karta.url) throw new Error("Kontekst panelu zmienił się.");
+          ? {...message.wiadomosc,stan:kontrolerPanelu.stanOkna(karta.windowId)} : message.wiadomosc;
+        let wynik;
+        try { wynik = await chrome.tabs.sendMessage(karta.id,wiadomosc); }
+        catch (blad) {
+          // „Receiving end does not exist” = content script jeszcze nie działa (ładowanie, nawigacja). To stan chwilowy.
+          odmowa("KARTA_NIEGOTOWA","Karta Eventis jeszcze się ładuje.");
+          console.debug("Panel: karta niegotowa",karta.id,blad?.message);
+          break;
+        }
+        if (wynik === undefined) { odmowa("KARTA_NIEGOTOWA","Karta Eventis jeszcze się ładuje."); break; }
+        const [aktualna] = await chrome.tabs.query({active:true,windowId:karta.windowId});
+        if (rewizja !== kontrolerPanelu.rewizja(message.identyfikatorOkna) || aktualna?.id !== karta.id || aktualna.url !== karta.url) { odmowa("KONTEKST_ZMIENIONY","Kontekst panelu zmienił się."); break; }
         if (message.wiadomosc.type === "WYBIERZ_PANEL_PLYWAJACY") await chrome.storage.local.set({eventisTrybPanelu:"plywajacy"});
         sendResponse({...wynik,identyfikatorKarty:karta.id});
         break;
@@ -654,9 +789,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!sender.tab?.id) throw new Error("Brak identyfikatora karty operacji.");
         const wynik = await wykonajClaimSeryjnie("pendingOperations",() => NARZEDZIA_OPERACJI.uzyskajClaimOperacji({
           pobierz:usunOsieroconeOperacje,
-          zapisz:async pendingOperations => chrome.storage.local.set({pendingOperations})
-        },{...operacja,tabId:sender.tab.id}));
+          zapisz:async pendingOperations => chrome.storage.local.set({pendingOperations}),
+          sprawdzKarte:sprawdzKarteWlasciciela
+        },{...operacja,tabId:sender.tab.id,heartbeatAt:new Date().toISOString()}));
+        logOperacji(wynik.ok ? "dzierżawa" : "odmowa dzierżawy",{operationId:operacja.operationId,code:wynik.code,powod:wynik.powod});
         sendResponse(wynik);
+        break;
+      }
+      case "SPRAWDZ_OPERACJE_STRONY": {
+        if (!sender.tab?.id) throw new Error("Brak identyfikatora karty operacji.");
+        sendResponse(await wykonajClaimSeryjnie("pendingOperations",() => ocenOperacjeStrony(sender,message)));
+        break;
+      }
+      case "ROZLICZ_OPERACJE": {
+        if (!sender.tab?.id) throw new Error("Brak identyfikatora karty operacji.");
+        sendResponse(await rozliczOperacje(sender,message));
+        break;
+      }
+      case "HEARTBEAT_PENDING_OPERATION": {
+        sendResponse(await zmienOperacje(message.klucz,message.identyfikatorOperacji,operacja =>
+          operacja.status === "CLAIMED" && operacja.tabId === sender.tab?.id ? {...operacja,heartbeatAt:new Date().toISOString()} : undefined));
+        break;
+      }
+      case "OZNACZ_WYSLANIE_ZAPISU": {
+        // Natywny przycisk Eventis: oznaczenie w pracowniku przetrwa przekierowanie /event/edit → /company.
+        sendResponse(await zmienOperacje(message.klucz,message.identyfikatorOperacji,operacja =>
+          operacja.status === "WAITING_FOR_SAVE" ? globalThis.NarzedziaOperacjiEventis.oznaczWyslanieZapisu(operacja) : undefined));
+        break;
+      }
+      case "ZWOLNIJ_CLAIM": {
+        sendResponse(await zmienOperacje(message.klucz,message.identyfikatorOperacji,operacja =>
+          operacja.status === "CLAIMED" && operacja.tabId === sender.tab?.id ? null : undefined));
         break;
       }
       case "RELEASE_PENDING_OPERATION": {
@@ -677,9 +840,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case "MERGE_QUEUE_ITEMS": {
         const wynik = await wykonajClaimSeryjnie("eventisImportQueue",async () => {
           const dane = await chrome.storage.local.get(["eventisImportQueue"]);
-          const kolejka = NARZEDZIA_KOLEJKI.scalElementyKolejki(Array.isArray(dane.eventisImportQueue) ? dane.eventisImportQueue : [],message.items || []);
-          await chrome.storage.local.set({eventisImportQueue:kolejka,eventisQueueSchemaVersion:2});
-          return kolejka;
+          return zapiszScalenieKolejki(Array.isArray(dane.eventisImportQueue) ? dane.eventisImportQueue : [],message.items || []);
         });
         sendResponse({ok:true,items:wynik});
         break;

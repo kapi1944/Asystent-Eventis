@@ -52,7 +52,8 @@ test("natywny zapis bez zmian zachowuje przypisanie kolejki przed przeładowanie
   });
   let obsluga;
   const obserwuj = odczytajFunkcje("../content/eventis.js","function obserwujRecznyZapisFormularza","async function zapiszFormularzZPanelu",{
-    $:()=>({addEventListener:(typ,obsluz)=>{assert.equal(typ,"submit");obsluga=obsluz;}}),rozpocznijOczekiwanieNaZapis:rozpocznij
+    $:()=>({addEventListener:(typ,obsluz)=>{assert.equal(typ,"submit");obsluga=obsluz;}}),rozpocznijOczekiwanieNaZapis:rozpocznij,
+    state:stan,chrome:{runtime:{sendMessage:async()=>({ok:true})}}
   });
   obserwuj();
   obsluga();
