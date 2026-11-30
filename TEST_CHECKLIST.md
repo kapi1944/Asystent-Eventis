@@ -1,4 +1,4 @@
-# Checklista testów v0.1.0
+# Checklista testów
 
 ## A. Instalacja
 - [ ] Rozszerzenie ładuje się w `chrome://extensions` bez błędów.
@@ -18,8 +18,8 @@
 - [ ] Zamknij kartę i otwórz ponownie to samo ogłoszenie.
 - [ ] Link ładuje się automatycznie z pamięci.
 - [ ] Przy zgodności tytułów powyżej 95% panel automatycznie pokazuje zielone potwierdzenie, bez przycisku potwierdzania.
-- [ ] Przy zgodności tytułów równej 95% lub niższej panel pokazuje ostrzeżenie, a `Uzupełnij brakujące` jest zablokowane do kliknięcia `Potwierdzam zgodność`.
-- [ ] Po ręcznym potwierdzeniu przycisk może zostać odblokowany.
+- [ ] Przy zgodności tytułów równej 95% lub niższej i braku zaufanego powiązania panel wymaga `Potwierdzam zgodność tytułu i linku`, o ile podobieństwo mieści się powyżej progu blokady.
+- [ ] Po ręcznym potwierdzeniu i ponownym otwarciu tej samej, niezmienionej pary panel korzysta z zapamiętanej decyzji. Zmiana tytułu, wariantu lub źródła wymaga ponownej oceny.
 - [ ] `Zapomnij link` usuwa mapowanie.
 
 ## D. Ochrona przed złym linkiem
@@ -29,7 +29,7 @@
 
 ## E. Terminy
 - [ ] Źródło pokazuje terminy potwierdzone/gwarantowane jako `JEST` albo `BRAK`.
-- [ ] Niepotwierdzone są informacyjne i nie trafiają do `missingTerms`.
+- [ ] Termin bez potwierdzenia źródłowego, kolejki lub operatora jest informacyjny i nie trafia do `missingTerms`.
 - [ ] Termin już istniejący w Eventis nie jest duplikowany.
 - [ ] Online ma właściwy typ, opis `-`, cenę i VAT.
 - [ ] Termin stacjonarny ma miasto i region.
@@ -68,3 +68,15 @@
 - [ ] Z aktywnym rekordem kolejki otwórz /event/edit/89180: „Użyj bieżącego ogłoszenia #89180” zapisuje przypisanie; po ponownej analizie i zmianie dopisku nadal działa.
 - [ ] Na stronie niezgodnego szkolenia brak propozycji użycia bieżącego ogłoszenia. Wariant 2-dniowy nie przypisuje się automatycznie do 3-dniowego.
 - [ ] Sprawdź tryb na przeglądarce bez sidePanel.open: floating pozostaje dostępny.
+
+## Produkcja — SEMPER 567 bez zapisu
+
+1. Przeładuj lokalne rozszerzenie i otwórz właściwe ogłoszenie w Eventis. Zapisz ID z `/event/edit/<ID>` i potwierdź organizatora oraz pełny tytuł z karty szkolenia SEMPER o ID `567`. Pomiń test, jeśli tytuł lub wariant się różni.
+2. W konsoli DevTools włącz zachowanie logów i poziom szczegółowy. Wpisz `sessionStorage.setItem('eventisSyncDebug', '1')`. Zrób zrzut formularza i panelu przed akcją. Wskaż brakujący termin z kolejki i, jeśli jest dostępny, inny potwierdzony termin spoza kolejki. Zanotuj oczekiwane daty, tryb, miasto i region, cenę netto, VAT, walutę i status potwierdzenia.
+3. W panelu bocznym użyj fioletowej akcji pojedynczego terminu kolejki. Przełącz się na panel pływający i użyj zielonej akcji dla drugiego terminu, jeśli jest dostępny. Porównaj wartości z oczekiwanymi i sprawdź, że pozostałe wiersze się nie zmieniły. W obu panelach sprawdź stan oczekiwania na zapis, liczniki akcji zbiorczych oraz brak ponownej akcji dodania wprowadzonego terminu.
+4. Zakończ bez używania `Zapisz kartę`, `Zapisz i wróć do listy` ani natywnego przycisku zapisu. Jeżeli próba pozostaje w panelu, użyj `Anuluj próbę / Odblokuj i sprawdź`, potem przeładuj formularz, aby odrzucić szkic. Jeżeli brak odpowiednich terminów, odnotuj pominięty wariant. Ręczny zapis i jego odzyskiwanie sprawdzaj na lokalnej atrapie.
+
+### Diagnostyka błędu
+
+- Przed anulowaniem lub odświeżeniem zachowaj godzinę, ID Eventis, ID SEMPER `567`, nazwę akcji i typ panelu oraz komunikat błędu. Dołącz zrzuty przed i po operacji, identyfikator pozycji kolejki lub wiersza `li_eventdate_*` oraz daty i lokalizację. Przy każdym niezgodnym polu podaj obie wartości. Zanotuj liczbę wierszy o tych samych datach i lokalizacji, różnice w cenie i treść blokady, jeżeli wystąpiła.
+- Zachowaj wpisy konsoli `Asystent Eventis: zweryfikowano termin` albo `Asystent Eventis: błąd wypełniania` oraz `Eventis Sync terminy`, `Eventis Sync powiązanie` i `Eventis Sync zapis`, jeśli wystąpiły. Z karty `chrome://extensions` otwórz konsolę pracownika rozszerzenia. Polecenie `await chrome.storage.local.get(['pendingOperations', 'eventisImportQueue', 'auditLog'])` odczytuje stan lokalny. Do raportu skopiuj tylko wpisy badanej operacji i powiązanych pozycji. Zachowaj `operationId`, `sourceId`, `expectedTerms`, `queueItemIds`, statusy i `errorMessage`. Brak operacji lub blokady również odnotuj. Po teście wyłącz logi przez `sessionStorage.removeItem('eventisSyncDebug')` w konsoli strony Eventis.

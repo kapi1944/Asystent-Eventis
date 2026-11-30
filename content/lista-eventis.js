@@ -30,6 +30,8 @@
     nierozpoznane:[],
     rozstrzygniecia:[],
     decyzje:{},
+    skanyPozycji:{},
+    aktywneWyszukiwanie:null,
     magazynMapowan:null,
     planOtwarcia:null,
     liczbaBledow:0,
@@ -41,6 +43,8 @@
   };
 
   const MAKSYMALNA_LICZBA_STRON = 40;
+  const SELEKTOR_ADRESOW_KARTY = "[data-reczny-url],[data-reczny-semper]";
+  let rewizjaPlanu = 0;
 
   const $ = (selektor, korzen=document) => korzen.querySelector(selektor);
   const $$ = (selektor, korzen=document) => Array.from(korzen.querySelectorAll(selektor));
@@ -136,15 +140,16 @@
     return [...adresy];
   }
 
-  function odswiezDopasowaniaZListy() {
+  function odswiezDopasowaniaZListy(wybraneKlucze = null) {
     const widoczne = pobierzOgloszeniaZDokumentu();
     const poprzednie = stan.ogloszenia;
     stan.ogloszenia = NARZEDZIA_LISTY.scalOgloszeniaEventis(poprzednie,widoczne);
     const zmienioneKlucze = new Set();
     stan.rozstrzygniecia = stan.rozstrzygniecia.map(pozycja => {
       const klucz = kluczRozstrzygniecia(pozycja);
+      if (wybraneKlucze && !wybraneKlucze.has(klucz)) return pozycja;
       const aktualna = aktualneRozstrzygniecie(pozycja);
-      const rozwiazana = aktualna.manualStatus || pozycja.status === "KNOWN_MAPPING" ? pozycja
+      const rozwiazana = aktualna.manualStatus || pozycja.status === "KNOWN_MAPPING" || stan.skanyPozycji?.[klucz]?.rozstrzygniecie ? pozycja
         : {...pozycja,...NARZEDZIA_LISTY.rozwiazGrupeTytulu({tytul:pozycja.sourceTitle},stan.ogloszenia,pozycja.organization)};
       const identyfikator = aktualna.manualStatus ? aktualna.selectedCandidate?.eventId : rozwiazana.selectedCandidate?.eventId;
       const noweOgloszenie = widoczne.find(ogloszenie => String(ogloszenie.eventisId) === String(identyfikator));
@@ -159,6 +164,7 @@
   function obserwujListeOgloszen() {
     let licznik = null;
     const odswiez = async () => {
+      if (stan.aktywneWyszukiwanie) return;
       if (stan.skanowanie.trwa || stan.preflight.trwa) {
         licznik = setTimeout(() => odswiez().catch(blad => console.error("Odświeżenie terminów Eventis",blad)),300);
         return;
@@ -167,6 +173,8 @@
       if (zmienioneKlucze.size) await uruchomPreflight(zmienioneKlucze);
     };
     new MutationObserver(zmiany => {
+      // Zmiana filtra przy wyszukiwaniu jednej karty nie jest zmianą całej kolejki.
+      if (stan.aktywneWyszukiwanie) return;
       if (!zmiany.some(zmiana => !zmiana.target.closest?.("#esync-root")
         && [...zmiana.addedNodes,...zmiana.removedNodes].some(wezel => wezel.nodeType === 1))) return;
       clearTimeout(licznik);
@@ -284,7 +292,7 @@
     return {ogloszenia,liczbaZapytan};
   }
 
-  async function pobierzWszystkieOgloszeniaZListy(tytuly) {
+  async function pobierzWszystkieOgloszeniaZListy(tytuly, wymusOdswiezenie = false) {
     const adresPoczatkowy = NARZEDZIA_LISTY.normalizujAdresStronyListyEventis(location.href);
     const odwiedzone = new Set(adresPoczatkowy ? [adresPoczatkowy] : []);
     const oczekujace = pobierzAdresyPaginacji(document,location.href).filter(adres => !odwiedzone.has(adres));
@@ -315,7 +323,7 @@
     if (oczekujace.length && odwiedzone.size >= MAKSYMALNA_LICZBA_STRON) {
       ostatniBlad = `Osiągnięto bezpieczny limit ${MAKSYMALNA_LICZBA_STRON} stron listy.`;
     }
-    const wynikPola = await pobierzOgloszeniaPrzezPoleWyszukiwania(tytuly,ogloszenia);
+    const wynikPola = await pobierzOgloszeniaPrzezPoleWyszukiwania(tytuly,ogloszenia,wymusOdswiezenie);
     ogloszenia = NARZEDZIA_LISTY.scalOgloszeniaEventis(ogloszenia,wynikPola.ogloszenia);
     return {ogloszenia,liczbaStron:odwiedzone.size,liczbaZapytan:wynikPola.liczbaZapytan,blad:ostatniBlad};
   }
@@ -355,7 +363,11 @@
     });
     stan.dopasowania = ocenGotowoscDopasowan(wynik.dopasowane);
     stan.nierozpoznane = wynik.nierozpoznane;
-    stan.rozstrzygniecia = wynik.rozstrzygniecia;
+    stan.rozstrzygniecia = wynik.rozstrzygniecia.map(pozycja => {
+      const lokalna = stan.skanyPozycji[kluczRozstrzygniecia(pozycja)]?.rozstrzygniecie;
+      return lokalna && pozycja.status !== "KNOWN_MAPPING"
+        ? {...lokalna,queueItemIds:pozycja.queueItemIds,indeksWejsciowy:pozycja.indeksWejsciowy} : pozycja;
+    });
   }
 
   function ocenGotowoscDopasowan(dopasowania) {
@@ -388,7 +400,7 @@
       .map(rekord => ({...NARZEDZIA_TERMINOW.zastosujReguleCzterodniowegoTerminu(rekord.start,rekord.end,rekord.city,null),confirmed:true}));
   }
 
-  async function sprawdzTerminyWydarzenia(rozstrzygniecie) {
+  async function sprawdzTerminyWydarzenia(rozstrzygniecie, ogloszenia = stan.ogloszenia) {
     const kandydat = rozstrzygniecie.selectedCandidate;
     const identyfikator = NARZEDZIA_LISTY.pobierzIdEventisZUrl(kandydat?.url);
     if (identyfikator && String(identyfikator) !== String(kandydat?.eventId)) throw new Error("Brak bezpiecznego adresu edycji wydarzenia Eventis.");
@@ -500,7 +512,7 @@
     if (!dokument.querySelector("form#eventForm")) throw new Error("Nie odnaleziono formularza wydarzenia Eventis.");
     const terminyEventis = NARZEDZIA_TERMINOW.odczytajTerminyEventis(dokument)
       .map(({start,end,city}) => ({start,end,city}));
-    const terminyListy = stan.ogloszenia?.find(ogloszenie => String(ogloszenie.eventisId) === identyfikator)?.terminy || [];
+    const terminyListy = ogloszenia?.find(ogloszenie => String(ogloszenie.eventisId) === identyfikator)?.terminy || [];
     return zakoncz(terminyEventis.length ? terminyEventis : terminyListy);
     } catch (blad) {
       return {...zakoncz([]),status:"ERROR",statusWeryfikacjiEventis:"ERROR",error:blad.message};
@@ -508,8 +520,9 @@
   }
 
   async function uruchomPreflight(wybraneKlucze = null) {
+    if (stan.aktywneWyszukiwanie) await stan.aktywneWyszukiwanie.zakonczone;
     if (stan.preflight.trwa || stan.skanowanie.trwa) return;
-    odswiezDopasowaniaZListy();
+    odswiezDopasowaniaZListy(wybraneKlucze);
     const pokolenie = ++stan.preflight.pokolenie;
     let rozstrzygniecia = stan.rozstrzygniecia.map(aktualneRozstrzygniecie)
       .filter(rozstrzygniecie => rozstrzygniecie.manualStatus !== "SKIPPED"
@@ -526,11 +539,12 @@
       if (pokolenie !== stan.preflight.pokolenie) return;
       stan.ogloszenia = NARZEDZIA_LISTY.scalOgloszeniaEventis(stan.ogloszenia,wynik.ogloszenia);
       stan.skanowanie.liczbaZapytan += wynik.liczbaZapytan;
-      odswiezDopasowaniaZListy();
+      odswiezDopasowaniaZListy(wybraneKlucze);
       rozstrzygniecia = rozstrzygniecia.map(pozycja => aktualneRozstrzygniecie(stan.rozstrzygniecia
         .find(aktualna => kluczRozstrzygniecia(aktualna) === kluczRozstrzygniecia(pozycja)) || pozycja));
     } catch (blad) {
       stan.preflight.trwa = false;
+      stan.skanowanie.blad = blad?.message || String(blad);
       renderuj();
       throw blad;
     }
@@ -652,12 +666,14 @@
     const plan = NARZEDZIA_LISTY.utworzPlanOtwarcia(stan.rozstrzygniecia.map(aktualneRozstrzygniecie)
       .map(rozstrzygniecie => ({...rozstrzygniecie,queueItemIds:(rozstrzygniecie.queueItemIds || []).filter(id => aktywne.has(id))}))
       .filter(rozstrzygniecie => rozstrzygniecie.queueItemIds.length));
-    const pozycje = plan.pozycje.map(pozycja => ({...pozycja,queueContext:stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)]?.queueContext}));
+    const pozycje = plan.pozycje.map(pozycja => ({...pozycja,queueContext:aktualnyWynikPreflightu(pozycja)?.queueContext}));
     return {...plan,pozycje,gotoweDoOtwarcia:pozycje.filter(pozycja => ["READY","CREATE_NEW"].includes(pozycja.status)).length,nierozstrzygniete:plan.nierozstrzygniete + plan.pozycje.length - pozycje.length};
   }
 
   async function odswiezPlanOtwarcia() {
+    const rewizja = ++rewizjaPlanu;
     const odpowiedz = await chrome.runtime.sendMessage({type:"PREPARE_EVENTIS_OPENING",plan:finalnyPlanOtwarcia().pozycje});
+    if (rewizja !== rewizjaPlanu) return;
     if (!odpowiedz?.ok) throw new Error(odpowiedz?.error || "Nie udało się przygotować planu otwarcia.");
     stan.planOtwarcia = odpowiedz;
   }
@@ -681,6 +697,7 @@
   }
 
   async function analizujWklejonyTekst() {
+    if (stan.aktywneWyszukiwanie) await stan.aktywneWyszukiwanie.zakonczone;
     if (stan.skanowanie.trwa || stan.preflight.trwa) return;
     stan.preflight = {trwa:false,sprawdzone:0,lacznie:0,wyniki:{},pokolenie:stan.preflight.pokolenie+1};
     const pole = $("#esync-lista-paste");
@@ -693,6 +710,7 @@
     stan.bladAnalizy = false;
     stan.komunikat = "";
     stan.skanowanie = {trwa:true,liczbaStron:1,liczbaZapytan:0,blad:""};
+    stan.skanyPozycji = {};
     renderuj();
     try {
     const tytulyDoWyszukania = [...new Set(rekordy.filter(rekord => !rekord.error).map(rekord => rekord.title).filter(Boolean))];
@@ -740,24 +758,91 @@
     }
   }
 
+  function uniewaznijWyszukiwaniePozycji(klucz) {
+    if (stan.aktywneWyszukiwanie?.klucz === klucz) stan.aktywneWyszukiwanie.anulowane = true;
+  }
+
+  async function wyszukajPonowniePozycje(klucz, przycisk) {
+    if (stan.aktywneWyszukiwanie || stan.skanowanie.trwa || stan.preflight.trwa) return;
+    const znajdzIndeks = () => stan.rozstrzygniecia.findIndex(pozycja => kluczRozstrzygniecia(pozycja) === klucz);
+    const zrodlo = stan.rozstrzygniecia[znajdzIndeks()];
+    if (!zrodlo || stan.decyzje[klucz]) return;
+
+    let zakoncz;
+    const operacja = {klucz,zakonczone:new Promise(rozwiaz => { zakoncz = rozwiaz; })};
+    const preflight = stan.preflight;
+    const aktualna = () => stan.rozstrzygniecia[znajdzIndeks()];
+    const nadalAktualna = () => !operacja.anulowane && stan.preflight === preflight && !stan.decyzje[klucz]
+      && aktualna() && aktualna().status !== "KNOWN_MAPPING";
+    stan.aktywneWyszukiwanie = operacja;
+    przycisk.disabled = true;
+    przycisk.textContent = "Wyszukiwanie…";
+
+    const zapiszBlad = blad => {
+      if (nadalAktualna()) stan.skanyPozycji[klucz] = {...stan.skanyPozycji[klucz],blad};
+    };
+    try {
+      const skan = await pobierzWszystkieOgloszeniaZListy([zrodlo.sourceTitle],true);
+      if (!nadalAktualna()) return;
+      const resolver = NARZEDZIA_LISTY.rozwiazGrupeTytulu({tytul:zrodlo.sourceTitle,normalizedTitle:zrodlo.normalizedSourceTitle},skan.ogloszenia,zrodlo.organization);
+      const kolizja = resolver.selectedCandidate && stan.rozstrzygniecia.some(pozycja =>
+        kluczRozstrzygniecia(pozycja) !== klucz && aktualneRozstrzygniecie(pozycja).selectedCandidate?.eventId === resolver.selectedCandidate.eventId);
+      if (skan.blad && (!resolver.selectedCandidate || kolizja)) return zapiszBlad(skan.blad);
+      const rozstrzygniecie = {...aktualna(),...resolver,...(kolizja ? {status:"AMBIGUOUS",selectedCandidate:null,reason:"COLLISION"} : {})};
+      const kandydat = rozstrzygniecie.selectedCandidate;
+      let wynik;
+      if (kandydat) {
+        try {
+          wynik = await sprawdzTerminyWydarzenia(rozstrzygniecie,skan.ogloszenia);
+        } catch (blad) {
+          wynik = {...NARZEDZIA_TERMINOW.ustalWynikPreflightu([],null,blad?.message || String(blad)),status:"NEEDS_ATTENTION"};
+        }
+      }
+      if (!nadalAktualna()) return;
+      const indeks = znajdzIndeks();
+      stan.rozstrzygniecia[indeks] = {...stan.rozstrzygniecia[indeks],...rozstrzygniecie,queueItemIds:stan.rozstrzygniecia[indeks].queueItemIds};
+      stan.skanyPozycji[klucz] = {blad:"",rozstrzygniecie:stan.rozstrzygniecia[indeks]};
+      if (wynik) preflight.wyniki[klucz] = {...wynik,eventId:kandydat.eventId,checkedAt:new Date().toISOString()};
+      else delete preflight.wyniki[klucz];
+      await odswiezPlanOtwarcia();
+    } catch (blad) {
+      zapiszBlad(blad?.message || String(blad));
+    } finally {
+      stan.aktywneWyszukiwanie = null;
+      zakoncz();
+      if (stan.preflight === preflight) renderujZmienionaKarte(klucz);
+    }
+  }
+
   function renderujPreflight(rozstrzygniecie) {
     if (rozstrzygniecie.manualStatus === "SKIPPED") return "";
     const klucz = kluczRozstrzygniecia(rozstrzygniecie);
-    const wynik = stan.preflight.wyniki[klucz];
-    const aktualny = wynik && String(wynik.eventId) === String(rozstrzygniecie.selectedCandidate?.eventId || "") ? wynik : null;
+    if (rozstrzygniecie.manualStatus === "CREATE_NEW") {
+      const przygotowana = NARZEDZIA_LISTY.utworzNoweOgloszenieRozstrzygniecia(rozstrzygniecie,location.origin);
+      if (rozstrzygniecie.selectedCandidate?.matchType !== "CREATE_NEW"
+        || rozstrzygniecie.selectedCandidate?.url !== przygotowana?.selectedCandidate.url) return "";
+      return `<div class="esync-preflight esync-akcje-glowne"><button class="esync-btn" data-preflight-open="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Otwórz formularz nowego ogłoszenia</button><button class="esync-btn esync-cofnij-wybor" data-cofnij-tworzenie="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Cofnij wybór</button></div>`;
+    }
+    if (!rozstrzygniecie.selectedCandidate?.eventId) return "";
+    const aktualny = aktualnyWynikPreflightu(rozstrzygniecie);
     const status = aktualny?.status || "UNVERIFIED";
     const brakujace = aktualny?.missingConfirmedTerms?.length;
     const akcje = status === "COMPLETE"
-      ? `<button class="esync-btn good" data-preflight-skip="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Pomiń otwieranie</button><button class="esync-btn" data-preflight-open="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Otwórz kartę mimo to</button>`
+      ? `<button class="esync-btn esync-akcja-pominiecia" data-preflight-skip="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Pomiń otwieranie</button><button class="esync-btn" data-preflight-open="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Otwórz kartę mimo to</button>`
       : `<button class="esync-btn primary" data-preflight-open="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>${brakujace ? "Otwórz kartę i uzupełnij" : "Otwórz kartę"}</button>`;
     return `<div class="esync-preflight"><div class="esync-akcje-glowne ${status === "COMPLETE" ? "esync-grid2" : ""}">${akcje}</div></div>`;
   }
 
-  function renderujTerminyPozycji(rozstrzygniecie) {
+  function aktualnyWynikPreflightu(rozstrzygniecie) {
+    if (!rozstrzygniecie) return;
+    const wynik = stan.preflight.wyniki[kluczRozstrzygniecia(rozstrzygniecie)];
+    if (wynik && String(wynik.eventId) === String(rozstrzygniecie.selectedCandidate?.eventId || "")) return wynik;
+  }
+
+  function renderujTerminyPozycji(rozstrzygniecie, terminyZrodla = []) {
     const elementy = stan.kolejka.filter(element => element.organization === stan.organizacja
       && element.normalizedTitle === rozstrzygniecie.normalizedSourceTitle
 );
-    const terminyZrodla = stan.preflight.wyniki[kluczRozstrzygniecia(rozstrzygniecie)]?.reconciliation?.terms || [];
     const widoczneKlucze = new Set();
     return elementy.map(element => {
       const termin = NARZEDZIA_KOLEJKI.dopasujElementKolejkiDoTerminow(element,terminyZrodla)[0];
@@ -766,18 +851,18 @@
       widoczneKlucze.add(kluczTerminu);
       const statusTerminu = termin?.existsOnEventis === true ? '<span class="esync-badge green">Dodany w Eventis</span>' : termin?.missingOnEventis === true ? '<span class="esync-badge yellow">Brakuje w Eventis</span>' : '<span class="esync-badge gray">Oczekuje</span>';
       const potwierdzonyKolejka = element.recordStatus === "CONFIRMED" && !(termin?.confirmedOnSemper ?? termin?.confirmed);
-      return `<div class="esync-termin-kolejki ${potwierdzonyKolejka ? "esync-termin-kolejki-niepotwierdzony" : ""}"><span>${esc(termin?.start || element.start)}${(termin?.end || element.end) !== (termin?.start || element.start) ? ` → ${esc(termin?.end || element.end)}` : ""} · ${esc(termin?.city || element.city)} ${potwierdzonyKolejka ? '<span class="esync-badge purple">POTW. Z KOLEJKI</span>' : ''} ${statusTerminu}</span><span class="esync-akcje-terminu">${element.status === "SKIPPED" ? `<button class="esync-btn" data-queue-restore="${esc(element.id)}">Przywróć</button>` : ["PENDING","ERROR","NEEDS_ATTENTION"].includes(element.status) ? `<button class="esync-btn warn" data-queue-skip="${esc(element.id)}">Pomiń</button>` : ""}<button class="esync-queue-remove" data-queue-remove="${esc(element.id)}" title="Usuń ten termin z kolejki" aria-label="Usuń ten termin z kolejki">×</button></span></div>`;
+      return `<div class="esync-termin-kolejki ${potwierdzonyKolejka ? "esync-termin-kolejki-niepotwierdzony" : ""}"><span>${esc(termin?.start || element.start)}${(termin?.end || element.end) !== (termin?.start || element.start) ? ` → ${esc(termin?.end || element.end)}` : ""} · ${esc(termin?.city || element.city)} ${potwierdzonyKolejka ? '<span class="esync-badge purple">POTW. Z KOLEJKI</span>' : ''} ${statusTerminu}</span><span class="esync-akcje-terminu">${element.status === "SKIPPED" ? `<button class="esync-btn" data-queue-restore="${esc(element.id)}">Przywróć</button>` : ["PENDING","ERROR","NEEDS_ATTENTION"].includes(element.status) ? `<button class="esync-btn esync-akcja-pominiecia" data-queue-skip="${esc(element.id)}">Pomiń</button>` : ""}<button class="esync-queue-remove" data-queue-remove="${esc(element.id)}" title="Usuń ten termin z kolejki" aria-label="Usuń ten termin z kolejki">×</button></span></div>`;
     }).join("");
   }
 
-  function wygladPozycji(rozstrzygniecie) {
-    const wynik = stan.preflight.wyniki[kluczRozstrzygniecia(rozstrzygniecie)];
-    const statusy = NARZEDZIA_KOLEJKI.ustalStatusyPowiazania(rozstrzygniecie,wynik,stan.organizacja,stan.skanowanie);
+  function wygladPozycji(rozstrzygniecie, wynik = stan.preflight.wyniki[kluczRozstrzygniecia(rozstrzygniecie)],
+    statusy = NARZEDZIA_KOLEJKI.ustalStatusyPowiazania(rozstrzygniecie,wynik,stan.organizacja,stan.skanowanie)) {
     if (["NOT_FOUND","CREATE_NEW"].includes(statusy.ogloszenie.status)) return {klasa:"brak-dopasowania",etykieta:statusy.ogloszenie.etykieta};
     if (statusy.ogloszenie.status === "AMBIGUOUS" || statusy.zrodlo.status === "AMBIGUOUS") return {klasa:"wymaga-uzupelnienia",etykieta:"Niejednoznaczne dopasowanie — wybierz właściwe"};
     if (statusy.zrodlo.status === "NOT_FOUND") return {klasa:"brak-zrodla",etykieta:statusy.zrodlo.etykieta};
     if (wynik?.status === "COMPLETE") return {klasa:"kompletne",etykieta:"Wszystkie potwierdzone terminy są w Eventis"};
-    if (wynik?.error || ["ERROR","UNKNOWN","SEARCHING"].includes(statusy.ogloszenie.status)) return {klasa:"nierozstrzygniete",etykieta:wynik?.error ? "Nie udało się zakończyć weryfikacji. Spróbuj ponownie." : statusy.ogloszenie.etykieta};
+    if (wynik?.error || statusy.ogloszenie.status === "ERROR") return {klasa:"blad",etykieta:wynik?.error ? "Nie udało się zakończyć weryfikacji. Spróbuj ponownie." : statusy.ogloszenie.etykieta};
+    if (["UNKNOWN","SEARCHING"].includes(statusy.ogloszenie.status)) return {klasa:"nierozstrzygniete",etykieta:statusy.ogloszenie.etykieta};
     if (["MISSING_TERMS","COUNT_MATCH_BUT_DIFFERENT","NEEDS_ATTENTION"].includes(wynik?.status)) return {klasa:"wymaga-uzupelnienia",etykieta:"Co najmniej jeden termin wymaga dodania lub sprawdzenia"};
     return {klasa:statusy.zrodlo.status === "FOUND" ? "kompletne" : "nierozstrzygniete",etykieta:"Ogłoszenie Eventis znaleziono; sprawdź terminy"};
   }
@@ -785,37 +870,43 @@
   function renderujPozycjeSzkolenia(pozycja, indeks) {
     const aktualna = aktualneRozstrzygniecie(pozycja);
     const klucz = kluczRozstrzygniecia(pozycja);
-    const wyglad = wygladPozycji(aktualna);
-    const wynikTerminow = stan.preflight.wyniki[klucz];
-    const statusy = NARZEDZIA_KOLEJKI.ustalStatusyPowiazania(aktualna,wynikTerminow,stan.organizacja,stan.skanowanie);
+    const wynikTerminow = aktualnyWynikPreflightu(aktualna);
+    const skanPozycji = stan.skanyPozycji?.[klucz];
+    const statusy = NARZEDZIA_KOLEJKI.ustalStatusyPowiazania(aktualna,wynikTerminow,stan.organizacja,skanPozycji || stan.skanowanie);
+    const wyglad = wygladPozycji(aktualna,wynikTerminow || null,statusy);
     const znaczniki = Object.values(statusy).map(status => `<span class="esync-badge ${status.klasa}">${esc(status.etykieta)}</span>`).join(" ");
     const adresSemper = stan.reczneAdresySemper[klucz] || wynikTerminow?.queueContext?.sourceUrl || "";
-    const problemPrzypisaniaSemper = Boolean(wynikTerminow && !wynikTerminow.queueContext?.sourceUrl);
     const recznySemper = stan.organizacja === "SEMPER" && aktualna.manualStatus !== "SKIPPED"
-      ? `<div class="esync-manual-preview"><label class="esync-small">Strona szkolenia SEMPER<input class="esync-input" data-reczny-semper="${esc(klucz)}" value="${esc(adresSemper)}" placeholder="https://www.szkolenia-semper.pl/component/trainings/details/szkolenie,325.html"></label><button class="esync-btn" data-zatwierdz-semper="${esc(klucz)}" style="width:100%;margin-top:5px" ${stan.preflight.trwa ? "disabled" : ""}>Użyj linku SEMPER i sprawdź</button></div>` : "";
+      ? `<details class="esync-manual-preview" data-sekcja="semper"><summary>Zmień link SEMPER</summary><label class="esync-small">Strona szkolenia SEMPER<input class="esync-input" data-reczny-semper="${esc(klucz)}" value="${esc(adresSemper)}" placeholder="https://www.szkolenia-semper.pl/component/trainings/details/szkolenie,325.html"></label><button class="esync-btn esync-akcja-sprawdzenia" data-zatwierdz-semper="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Użyj linku SEMPER i sprawdź</button></details>` : "";
     const oznaczenieKolejki = wynikTerminow?.reconciliation?.terms.some(termin => termin.confirmationConflict)
       ? '<div class="esync-danger">Konflikt odpotwierdzenia — wymaga uwagi. Terminy Eventis nie są usuwane.</div>'
       : wynikTerminow?.statusZrodla === "FOUND" && wynikTerminow.reconciliation?.unmatchedQueueTerms.length
         ? `<div class="esync-problem-zrodla">${esc(stan.organizacja)}: nie znaleziono konkretnego terminu ze znalezionej strony szkolenia. Sprawdź dane kolejki w formularzu.</div>`
         : wynikTerminow?.reconciliation?.terms.some(termin => termin.confirmedByQueue && !termin.confirmedOnSemper)
           ? `<div class="esync-alarm-kolejki"><span class="esync-badge purple">POTW. Z KOLEJKI</span> ${esc(stan.organizacja)} nie oznacza jeszcze potwierdzenia tego terminu.</div>` : '';
-    const tworzenie = aktualna.manualStatus === "CREATE_NEW" ? '<div class="esync-danger esync-small">Wybrano utworzenie nowego ogłoszenia.</div>' : "";
+    const tworzenie = aktualna.manualStatus === "CREATE_NEW" ? '<div class="esync-wybor-tworzenia esync-small" role="status">Wybrano utworzenie nowego ogłoszenia</div>' : "";
     const pominieto = aktualna.manualStatus === "SKIPPED" ? '<div class="esync-info esync-small">Tytuł pominięty.</div>' : "";
     const kandydaci = pozycja.status === "AMBIGUOUS" && aktualna.manualStatus !== "CREATE_NEW" ? (pozycja.candidates || []).slice(0,5).map(kandydat => `<label class="esync-choice"><input type="radio" name="esync-wybor-${indeks}" data-wybor-klucz="${esc(klucz)}" value="${esc(kandydat.eventId)}" ${aktualna.manualStatus === "MANUAL_MATCH" && aktualna.selectedCandidate.eventId === kandydat.eventId ? "checked" : ""}> <b>${esc(kandydat.title)}</b><small>Zgodność: ${Math.round(kandydat.score*100)}% · ${esc(kandydat.url)}</small></label>`).join("") : "";
-    const recznyUrl = ["NOT_FOUND","AMBIGUOUS"].includes(pozycja.status) && aktualna.manualStatus !== "CREATE_NEW" ? `<div class="esync-manual-preview"><input class="esync-input" data-reczny-url="${esc(klucz)}" placeholder="https://eventis.pl/event/edit/123"><button class="esync-btn" data-zatwierdz-url="${esc(klucz)}" style="width:100%;margin-top:5px">Wskaż istniejące ogłoszenie</button></div><button class="esync-btn" data-ponow-wyszukiwanie="1" style="width:100%;margin-top:5px">Wyszukaj ponownie</button>` : "";
+    const recznyUrl = `<details class="esync-manual-preview esync-powiaz-ogloszenie" data-sekcja="powiazanie"><summary>Powiąż z istniejącym ogłoszeniem</summary><label class="esync-small">Adres ogłoszenia Eventis<input class="esync-input" data-reczny-url="${esc(klucz)}" placeholder="https://eventis.pl/event/edit/123"></label><button class="esync-btn esync-akcja-powiazania" data-zatwierdz-url="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Wskaż istniejące ogłoszenie</button></details>`;
     const wymagaDecyzji = !aktualna.selectedCandidate && aktualna.manualStatus !== "SKIPPED" && aktualna.manualStatus !== "CREATE_NEW";
-    const opisDecyzji = statusy.ogloszenie.status === "NOT_FOUND" ? "" : `<div class="${statusy.ogloszenie.klasa === "red" ? "esync-danger" : statusy.ogloszenie.klasa === "yellow" ? "esync-warning" : "esync-neutralny"} esync-small">${statusy.ogloszenie.status === "AMBIGUOUS" ? "Wybierz właściwe wydarzenie Eventis." : statusy.ogloszenie.etykieta}</div>`;
-    const decyzje = wymagaDecyzji ? `${opisDecyzji}${kandydaci}${recznyUrl}<button class="esync-btn danger" data-utworz-nowe="${esc(klucz)}" style="width:100%;margin-top:5px">Utwórz nowe ogłoszenie</button><button class="esync-btn warn" data-pomin-tytul="${esc(klucz)}" style="width:100%;margin-top:5px">Pomiń ten tytuł</button>` : "";
-    return `<div data-klucz-karty="${esc(klucz)}" class="esync-pozycja-szkolenia esync-kolejka-${wyglad.klasa}"><div class="esync-row esync-wrap esync-statusy-powiazania">${znaczniki}</div><div class="esync-naglowek-szkolenia"><span class="esync-dioda" title="${esc(wyglad.etykieta)}"></span><div><div class="esync-term-main">${esc(pozycja.sourceTitle)}</div></div></div>${wynikTerminow?.bladZrodla ? `<div class="${statusy.zrodlo.klasa === "red" ? "esync-danger" : statusy.zrodlo.klasa === "yellow" ? "esync-warning" : "esync-neutralny"}">${esc(wynikTerminow.bladZrodla)}</div>` : ""}${renderujTerminyPozycji(pozycja)}${oznaczenieKolejki}${problemPrzypisaniaSemper ? recznySemper : ""}${tworzenie}${pominieto}${decyzje}<div class="esync-akcje-karty"><button class="esync-btn" data-preflight-retry="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Sprawdź ponownie</button><button class="esync-btn esync-zmien-przypisanie" data-zmien-mapowanie="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Zmień przypisanie</button></div>${renderujPreflight(aktualna)}${recznySemper && !problemPrzypisaniaSemper ? `<details class="esync-manual-preview"><summary>Zmień link SEMPER</summary>${recznySemper}</details>` : ""}</div>`;
+    const opisDecyzji = statusy.ogloszenie.status === "NOT_FOUND" || skanPozycji?.blad ? "" : `<div class="${statusy.ogloszenie.klasa === "red" ? "esync-danger" : statusy.ogloszenie.klasa === "yellow" ? "esync-warning" : "esync-neutralny"} esync-small">${statusy.ogloszenie.status === "AMBIGUOUS" ? "Wybierz właściwe wydarzenie Eventis." : statusy.ogloszenie.etykieta}</div>`;
+    const potwierdzonyBrak = statusy.ogloszenie.status === "NOT_FOUND";
+    const szuka = stan.aktywneWyszukiwanie?.klucz === klucz;
+    const ponowWyszukiwanie = `<button class="esync-btn esync-ponow-wyszukiwanie" data-ponow-wyszukiwanie="${esc(klucz)}" ${szuka || stan.preflight.trwa || stan.skanowanie.trwa ? "disabled" : ""}>${szuka ? "Wyszukiwanie…" : "Wyszukaj ponownie"}</button>`;
+    const utworzNowe = `<button class="esync-btn ${potwierdzonyBrak ? "esync-akcja-tworzenia" : ""}" data-utworz-nowe="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}><span aria-hidden="true">＋</span> Utwórz nowe ogłoszenie</button>`;
+    const akcjeSerwisowe = `<div class="esync-akcje-karty"><button class="esync-btn esync-akcja-sprawdzenia" data-preflight-retry="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Sprawdź ponownie</button><button class="esync-btn esync-zmien-przypisanie" data-zmien-mapowanie="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Zmień przypisanie</button></div>`;
+    const wiecejOpcji = `<details class="esync-wiecej-opcji" data-sekcja="opcje"><summary>Więcej opcji</summary>${potwierdzonyBrak || statusy.ogloszenie.status === "AMBIGUOUS" ? ponowWyszukiwanie : ""}${akcjeSerwisowe}<button class="esync-btn esync-akcja-pominiecia" data-pomin-tytul="${esc(klucz)}" ${stan.preflight.trwa ? "disabled" : ""}>Pomiń ten tytuł</button>${statusy.ogloszenie.status === "AMBIGUOUS" ? utworzNowe : ""}</details>`;
+    const decyzje = wymagaDecyzji ? `${opisDecyzji}${kandydaci}${!potwierdzonyBrak && statusy.ogloszenie.status !== "AMBIGUOUS" ? ponowWyszukiwanie : ""}${recznyUrl}${wiecejOpcji}` : "";
+    return `<div data-klucz-karty="${esc(klucz)}" class="esync-pozycja-szkolenia esync-kolejka-${wyglad.klasa}"><div class="esync-row esync-wrap esync-statusy-powiazania">${znaczniki}</div><div class="esync-naglowek-szkolenia"><span class="esync-dioda" title="${esc(wyglad.etykieta)}"></span><div><div class="esync-term-main">${esc(pozycja.sourceTitle)}</div></div></div>${wynikTerminow?.bladZrodla ? `<div class="${statusy.zrodlo.klasa === "red" ? "esync-danger" : statusy.zrodlo.klasa === "yellow" ? "esync-warning" : "esync-neutralny"}">${esc(wynikTerminow.bladZrodla)}</div>` : ""}${renderujTerminyPozycji(pozycja,wynikTerminow?.reconciliation?.terms)}${wymagaDecyzji && potwierdzonyBrak ? utworzNowe : ""}${oznaczenieKolejki}${skanPozycji?.blad ? `<div class="esync-danger esync-small" role="status">${esc(skanPozycji.blad)}</div>` : ""}${tworzenie}${pominieto}${decyzje}${!wymagaDecyzji && aktualna.manualStatus !== "CREATE_NEW" ? akcjeSerwisowe : ""}${renderujPreflight(aktualna)}${recznySemper}</div>`;
   }
 
-  function renderujWyniki() {
+  function renderujWyniki(tylkoKlucz = null) {
     if (!stan.rekordy.length) return "";
     const automatyczne = stan.rozstrzygniecia.filter(pozycja => pozycja.status === "AUTO_MATCH").length;
     const znaneMapowania = stan.rozstrzygniecia.filter(pozycja => pozycja.status === "KNOWN_MAPPING");
     const wymagajaWyboru = stan.rozstrzygniecia.filter(pozycja => pozycja.status === "AMBIGUOUS").length;
     const nieZnaleziono = stan.rozstrzygniecia.filter(pozycja => pozycja.status === "NOT_FOUND").length;
-    const wierszeSzkolen = stan.rozstrzygniecia.map(renderujPozycjeSzkolenia).join("");
+    const wierszeSzkolen = stan.rozstrzygniecia.map((pozycja,indeks) => tylkoKlucz === null || kluczRozstrzygniecia(pozycja) === tylkoKlucz ? renderujPozycjeSzkolenia(pozycja,indeks) : "").join("");
     const kompletne = stan.rozstrzygniecia.filter(pozycja => {
       const aktualna = aktualneRozstrzygniecie(pozycja);
       const wynik = stan.preflight.wyniki[kluczRozstrzygniecia(aktualna)];
@@ -827,8 +918,8 @@
     const planOtwarcia = stan.planOtwarcia;
     const podsumowanieOtwarcia = planOtwarcia ? `<div class="esync-import-summary"><span>Gotowe: <b>${planOtwarcia.gotowe}</b></span><span>Już otwarte: <b>${planOtwarcia.juzOtwarte.length}</b></span><span>Do otwarcia: <b>${planOtwarcia.doOtwarcia.length}</b></span><span>Kompletne: <b>${kompletne.length}</b></span><span>Wymagają uwagi: <b>${wymagajaUwagi}</b></span></div>${planOtwarcia.konflikty.length ? `<div class="esync-warning esync-small">Konflikty mapowań: ${planOtwarcia.konflikty.length}. Ten sam event nie zostanie otwarty drugi raz.</div>` : ""}` : '<div class="esync-small esync-muted">Sprawdzanie już otwartych kart…</div>';
     const przyciskOtwarcia = planOtwarcia ? `<button id="esync-otworz-karty" class="esync-btn good" ${planOtwarcia.doOtwarcia.length && !stan.preflight.trwa ? "" : "disabled"}>OTWÓRZ ${planOtwarcia.doOtwarcia.length} KART EVENTIS</button>` : "";
-    const stopka = `<div class="esync-sticky-footer"><button id="esync-pomin-kompletne" class="esync-btn" ${kompletne.length && !stan.preflight.trwa ? "" : "disabled"}>Pomiń wszystkie kompletne</button>${przyciskOtwarcia}</div>`;
-    return `<div class="esync-card"><div class="esync-section-title"><span>Szkolenia do obsługi</span><span>${stan.rozstrzygniecia.length}</span></div><div class="esync-import-summary"><span>✓ automatycznie: <b>${automatyczne}</b></span><span>★ zapamiętane: <b>${znaneMapowania.length}</b></span><span>⚠ wybór: <b>${wymagajaWyboru}</b></span><span>✕ nie znaleziono: <b>${nieZnaleziono}</b></span></div>${stan.liczbaBledow?`<div class="esync-danger esync-small">Błędne rekordy: ${stan.liczbaBledow}. Nie trafią do kolejki.</div>`:""}${postep}${wierszeSzkolen || '<div class="esync-small esync-muted">Brak szkoleń do obsługi.</div>'}<div class="esync-divider"></div><div class="esync-import-summary"><span>Nierozstrzygnięte: <b>${plan.nierozstrzygniete}</b></span></div>${podsumowanieOtwarcia}${stopka}</div>`;
+    const stopka = `<div class="esync-sticky-footer"><button id="esync-pomin-kompletne" class="esync-btn esync-akcja-pominiecia" ${kompletne.length && !stan.preflight.trwa ? "" : "disabled"}>Pomiń wszystkie kompletne</button>${przyciskOtwarcia}</div>`;
+    return `<div class="esync-card esync-wyniki"><div data-podsumowanie-kart="statusy"><div class="esync-section-title"><span>Szkolenia do obsługi</span><span>${stan.rozstrzygniecia.length}</span></div><div class="esync-import-summary"><span>✓ automatycznie: <b>${automatyczne}</b></span><span>★ zapamiętane: <b>${znaneMapowania.length}</b></span><span>⚠ wybór: <b>${wymagajaWyboru}</b></span><span>✕ nie znaleziono: <b>${nieZnaleziono}</b></span></div>${stan.liczbaBledow?`<div class="esync-danger esync-small">Błędne rekordy: ${stan.liczbaBledow}. Nie trafią do kolejki.</div>`:""}${postep}</div>${wierszeSzkolen || '<div class="esync-small esync-muted">Brak szkoleń do obsługi.</div>'}<div data-podsumowanie-kart="otwarcie"><div class="esync-divider"></div><div class="esync-import-summary"><span>Nierozstrzygnięte: <b>${plan.nierozstrzygniete}</b></span></div>${podsumowanieOtwarcia}</div>${stopka}</div>`;
   }
 
   function renderujSeryjnaKolejke() {
@@ -844,7 +935,7 @@
       const przycisk = element.status === "SKIPPED"
         ? `<button class="esync-btn" data-queue-restore="${esc(element.id)}">Przywróć</button>`
         : ["PENDING","ERROR","NEEDS_ATTENTION"].includes(element.status)
-          ? `<button class="esync-btn warn" data-queue-skip="${esc(element.id)}">Pomiń</button>` : "";
+          ? `<button class="esync-btn esync-akcja-pominiecia" data-queue-skip="${esc(element.id)}">Pomiń</button>` : "";
       return `<div class="esync-import-row esync-kolejka-${status.klasa}"><span class="esync-dioda" title="${esc(status.etykieta)}"></span><div><div class="esync-term-main">${esc(element.title)}</div><div class="esync-term-sub">${esc(element.start)} · ${esc(element.city)} · ${esc(status.etykieta)}</div></div>${przycisk}<button class="esync-queue-remove" data-queue-remove="${esc(element.id)}" title="Usuń ten termin z kolejki" aria-label="Usuń ten termin z kolejki">×</button></div>`;
     }).join("");
     const stanSkanowania = stan.skanowanie.trwa
@@ -862,7 +953,12 @@
     const karta = karty.find(element => element.getBoundingClientRect().bottom > gora);
     return {scroll:kontener.scrollTop,klucz:karta?.dataset.kluczKarty,
       przesuniecie:karta ? karta.getBoundingClientRect().top - gora : 0,
-      szczegoly:karty.map(element => ({klucz:element.dataset.kluczKarty,otwarte:$$("details",element).map(szczegoly => szczegoly.open)}))};
+      szczegoly:karty.map(element => ({
+        klucz:element.dataset.kluczKarty,
+        otwarte:$$("details",element).map((szczegoly,indeks) => ({klucz:szczegoly.dataset?.sekcja || indeks,otwarte:szczegoly.open})),
+        adresy:$$(SELEKTOR_ADRESOW_KARTY,element).filter(pole => pole.value !== pole.defaultValue)
+          .map(pole => ({semper:"recznySemper" in pole.dataset,wartosc:pole.value}))
+      }))};
   }
 
   function przywrocWidok(korzen, widok) {
@@ -871,11 +967,38 @@
     const karty = $$("[data-klucz-karty]",kontener);
     for (const karta of karty) {
       const zapis = widok.szczegoly.find(element => element.klucz === karta.dataset.kluczKarty);
-      if (zapis) $$("details",karta).forEach((szczegoly,indeks) => { szczegoly.open = zapis.otwarte[indeks]; });
+      if (!zapis) continue;
+      $$("details",karta).forEach((szczegoly,indeks) => { szczegoly.open = zapis.otwarte.find(wpis => wpis.klucz === (szczegoly.dataset?.sekcja || indeks))?.otwarte || false; });
+      for (const pole of $$(SELEKTOR_ADRESOW_KARTY,karta)) {
+        const adres = zapis.adresy.find(wpis => wpis.semper === ("recznySemper" in pole.dataset));
+        if (adres) pole.value = adres.wartosc;
+      }
     }
     kontener.scrollTop = widok.scroll;
     const karta = karty.find(element => element.dataset.kluczKarty === widok.klucz);
-    if (karta) kontener.scrollTop += karta.getBoundingClientRect().top - kontener.getBoundingClientRect().top - widok.przesuniecie;
+    if (karta) kontener.scrollTop += (karta.getBoundingClientRect().top - kontener.getBoundingClientRect().top - widok.przesuniecie) / (kontener.currentCSSZoom || 1);
+  }
+
+  function renderujZmienionaKarte(klucz) {
+    const korzen = $("#esync-root");
+    const wyniki = korzen?.querySelector(".esync-wyniki");
+    const karta = wyniki && $$("[data-klucz-karty]",wyniki).find(element => element.dataset.kluczKarty === klucz);
+    if (!karta) return;
+    const widok = zapamietajWidok(korzen);
+    const szablon = document.createElement("template");
+    szablon.innerHTML = renderujWyniki(klucz);
+    const nowaKarta = $("[data-klucz-karty]",szablon.content);
+    if (!nowaKarta) return;
+    karta.replaceWith(nowaKarta);
+    podlaczAkcjeKart(nowaKarta);
+    for (const element of $$("[data-podsumowanie-kart],.esync-sticky-footer",wyniki)) {
+      const aktualny = $(element.dataset.podsumowanieKart
+        ? `[data-podsumowanie-kart="${element.dataset.podsumowanieKart}"]` : ".esync-sticky-footer",szablon.content);
+      if (!aktualny || element.isEqualNode(aktualny)) continue;
+      element.replaceWith(aktualny);
+      if (aktualny.matches(".esync-sticky-footer")) podlaczAkcjeStopki(aktualny);
+    }
+    przywrocWidok(korzen,widok);
   }
 
   function renderuj() {
@@ -933,12 +1056,27 @@
       stan.nierozpoznane = [];
       stan.rozstrzygniecia = [];
       stan.decyzje = {};
+      stan.skanyPozycji = {};
+      rewizjaPlanu++;
       stan.preflight = {trwa:false,sprawdzone:0,lacznie:0,wyniki:{},pokolenie:stan.preflight.pokolenie+1};
       stan.planOtwarcia = null;
       stan.komunikat = "Wyczyszczono całą kolejkę.";
       stan.bladAnalizy = false;
       renderuj();
     }));
+    podlaczAkcjeStopki(korzen);
+    podlaczAkcjeKart(korzen);
+  }
+
+  function podlaczAkcjeStopki(korzen) {
+    $("#esync-otworz-karty",korzen)?.addEventListener("click",obsluzAsynchronicznie(otworzGotoweKarty));
+    $("#esync-pomin-kompletne",korzen)?.addEventListener("click",obsluzAsynchronicznie(async () => {
+      await ustawDecyzjeKompletnych(new Set(Object.keys(stan.preflight.wyniki).filter(klucz => stan.preflight.wyniki[klucz].status === "COMPLETE")),true);
+    }));
+  }
+
+  function podlaczAkcjeKart(korzen) {
+    const $$ = selektor => Array.from(korzen.querySelectorAll(selektor));
     $$('[data-queue-remove]').forEach(przycisk => przycisk.addEventListener("click",obsluzAsynchronicznie(async () => {
       const zapis = await chrome.runtime.sendMessage({type:"REMOVE_QUEUE_ITEMS",itemIds:[przycisk.dataset.queueRemove]});
       if (!zapis?.ok) throw new Error(zapis?.error || "Nie udało się usunąć terminu z kolejki.");
@@ -965,10 +1103,6 @@
       await odswiezPlanOtwarcia();
       renderuj();
     }));
-    $("#esync-otworz-karty")?.addEventListener("click",obsluzAsynchronicznie(otworzGotoweKarty));
-    $("#esync-pomin-kompletne")?.addEventListener("click",obsluzAsynchronicznie(async () => {
-      await ustawDecyzjeKompletnych(new Set(Object.keys(stan.preflight.wyniki).filter(klucz => stan.preflight.wyniki[klucz].status === "COMPLETE")),true);
-    }));
     $$('[data-preflight-skip]').forEach(przycisk => przycisk.addEventListener("click",obsluzAsynchronicznie(async () => {
       await ustawDecyzjeKompletnych(new Set([przycisk.dataset.preflightSkip]),true);
     })));
@@ -978,12 +1112,10 @@
     $$('[data-preflight-open]').forEach(przycisk => przycisk.addEventListener("click",obsluzAsynchronicznie(async () => {
       const klucz = przycisk.dataset.preflightOpen;
       const rozstrzygniecie = stan.rozstrzygniecia.map(aktualneRozstrzygniecie).find(wpis => kluczRozstrzygniecia(wpis) === klucz);
-      const wynik = stan.preflight.wyniki[klucz];
-      const aktualnyWynik = wynik && String(wynik.eventId) === String(rozstrzygniecie?.selectedCandidate?.eventId || "") ? wynik : null;
-      if (stan.organizacja === "SEMPER" && !aktualnyWynik?.queueContext) {
-        const pozycja = stan.rozstrzygniecia.map(aktualneRozstrzygniecie).find(wpis => kluczRozstrzygniecia(wpis) === klucz);
-        const kandydat = pozycja?.selectedCandidate;
-        if (!kandydat?.eventId || pozycja.manualStatus === "SKIPPED") return pokazKomunikat("Najpierw wybierz wydarzenie Eventis.");
+      const aktualnyWynik = aktualnyWynikPreflightu(rozstrzygniecie);
+      if (stan.organizacja === "SEMPER" && rozstrzygniecie?.manualStatus !== "CREATE_NEW" && !aktualnyWynik?.queueContext) {
+        const kandydat = rozstrzygniecie?.selectedCandidate;
+        if (!kandydat?.eventId || rozstrzygniecie.manualStatus === "SKIPPED") return pokazKomunikat("Najpierw wybierz wydarzenie Eventis.");
         const odpowiedz = await chrome.runtime.sendMessage({type:"OTWORZ_EVENTIS_RECZNIE",url:kandydat.url,eventId:kandydat.eventId});
         if (!odpowiedz?.ok) throw new Error(odpowiedz?.error || "Nie udało się otworzyć karty Eventis.");
         return;
@@ -994,7 +1126,7 @@
           .filter(wpis => kluczRozstrzygniecia(wpis) === klucz)
           .map(wpis => ({...wpis,queueItemIds:[]}))).pozycje[0];
       if (!pozycja) return pokazKomunikat("To wydarzenie nie ma aktywnych potwierdzonych terminów do otwarcia.");
-      const odpowiedz = await chrome.runtime.sendMessage({type:"OPEN_EVENTIS_PLAN",plan:[{...pozycja,queueContext:aktualnyWynik?.queueContext}],organization:stan.organizacja});
+      const odpowiedz = await chrome.runtime.sendMessage({type:"OPEN_EVENTIS_PLAN",plan:[{...pozycja,queueContext:aktualnyWynikPreflightu(pozycja)?.queueContext}],organization:stan.organizacja});
       if (!odpowiedz?.ok) throw new Error(odpowiedz?.error || "Nie udało się otworzyć karty Eventis.");
       await odswiezPlanOtwarcia();
       renderuj();
@@ -1003,6 +1135,7 @@
       const zrodlo = stan.rozstrzygniecia.find(pozycja => kluczRozstrzygniecia(pozycja) === pole.dataset.wyborKlucz);
       const wybor = NARZEDZIA_LISTY.wybierzKandydataRozstrzygniecia(zrodlo,pole.value);
       if (wybor) {
+        uniewaznijWyszukiwaniePozycji(pole.dataset.wyborKlucz);
         stan.decyzje[pole.dataset.wyborKlucz] = wybor;
         await zapiszRozstrzygniecie(wybor,"manual");
       }
@@ -1012,7 +1145,10 @@
     })));
     $$('[data-pomin-tytul]').forEach(przycisk => przycisk.addEventListener("click",obsluzAsynchronicznie(async () => {
       const zrodlo = stan.rozstrzygniecia.find(pozycja => kluczRozstrzygniecia(pozycja) === przycisk.dataset.pominTytul);
-      if (zrodlo) stan.decyzje[przycisk.dataset.pominTytul] = NARZEDZIA_LISTY.pominRozstrzygniecie(zrodlo);
+      if (zrodlo) {
+        uniewaznijWyszukiwaniePozycji(przycisk.dataset.pominTytul);
+        stan.decyzje[przycisk.dataset.pominTytul] = NARZEDZIA_LISTY.pominRozstrzygniecie(zrodlo);
+      }
       await odswiezPlanOtwarcia();
       renderuj();
     })));
@@ -1021,7 +1157,13 @@
       const zrodlo = stan.rozstrzygniecia.find(pozycja => kluczRozstrzygniecia(pozycja) === klucz);
       const wybor = NARZEDZIA_LISTY.utworzNoweOgloszenieRozstrzygniecia(zrodlo,location.origin);
       if (!wybor) return pokazKomunikat("Nie udało się przygotować bezpiecznego adresu nowego ogłoszenia Eventis.");
+      uniewaznijWyszukiwaniePozycji(klucz);
       stan.decyzje[klucz] = wybor;
+      await odswiezPlanOtwarcia();
+      renderuj();
+    })));
+    $$('[data-cofnij-tworzenie]').forEach(przycisk => przycisk.addEventListener("click",obsluzAsynchronicznie(async () => {
+      delete stan.decyzje[przycisk.dataset.cofnijTworzenie];
       await odswiezPlanOtwarcia();
       renderuj();
     })));
@@ -1030,6 +1172,7 @@
       const pole = $$('[data-reczny-semper]').find(element => element.dataset.recznySemper === klucz);
       const adres = NARZEDZIA_WYSZUKIWANIA.absolutnyUrlSemper(pole?.value || "");
       if (!NARZEDZIA_WYSZUKIWANIA.czySzczegolySemper(adres)) return pokazKomunikat("Wklej pełny link do strony szkolenia SEMPER.");
+      uniewaznijWyszukiwaniePozycji(klucz);
       const dane = await chrome.storage.local.get(["reczneAdresySemper"]);
       const adresy = {...dane.reczneAdresySemper,[klucz]:adres};
       await chrome.storage.local.set({reczneAdresySemper:adresy});
@@ -1042,6 +1185,7 @@
       const zrodlo = stan.rozstrzygniecia.find(pozycja => kluczRozstrzygniecia(pozycja) === klucz);
       const propozycja = NARZEDZIA_LISTY.wybierzRecznyUrlEventis(zrodlo,pole?.value || "");
       if (!propozycja) return pokazKomunikat("Wklej adres edycji Eventis, np. https://eventis.pl/event/edit/123. Link szkolenia SEMPER/IIST nie zawiera ID wydarzenia Eventis.");
+      uniewaznijWyszukiwaniePozycji(klucz);
       const wybor = await zweryfikujReczneOgloszenie(propozycja);
       stan.decyzje[klucz] = wybor;
       renderuj();
@@ -1055,6 +1199,8 @@
       const indeks = stan.rozstrzygniecia.findIndex(pozycja => kluczRozstrzygniecia(pozycja) === klucz);
       const zrodlo = stan.rozstrzygniecia[indeks];
       if (!zrodlo) return;
+      uniewaznijWyszukiwaniePozycji(klucz);
+      delete stan.skanyPozycji[klucz];
       stan.magazynMapowan = MAPOWANIA_WYDARZEN.usunMapowanie(stan.magazynMapowan,zrodlo.organization,zrodlo.normalizedSourceTitle);
       await zapiszMagazynMapowan();
       const ponownyResolver = NARZEDZIA_LISTY.rozwiazGrupeTytulu({tytul:zrodlo.sourceTitle,normalizedTitle:zrodlo.normalizedSourceTitle},stan.ogloszenia,zrodlo.organization);
@@ -1063,7 +1209,7 @@
       await odswiezPlanOtwarcia();
       renderuj();
     })));
-    $$('[data-ponow-wyszukiwanie]').forEach(przycisk => przycisk.addEventListener("click",obsluzAsynchronicznie(analizujWklejonyTekst)));
+    $$('[data-ponow-wyszukiwanie]').forEach(przycisk => przycisk.addEventListener("click",obsluzAsynchronicznie(() => wyszukajPonowniePozycje(przycisk.dataset.ponowWyszukiwanie,przycisk))));
   }
 
   async function inicjalizuj() {

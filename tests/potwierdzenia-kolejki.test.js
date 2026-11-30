@@ -85,7 +85,8 @@ test("potwierdzony zapis kończy tylko pozycje operacji, bez zbiorczego kończen
       storageGet:async()=>({eventisImportQueue:rekordy,pendingOperations:zOperacja ? {operacja} : {},sheetOutbox:[]}),
       storageSet:async()=>{},zapiszElementyKolejki:async zmiany=>{zapisane=zmiany;},audit:async()=>{},render:()=>{},toast:()=>{},
       kluczStorageOperacji:()=>"operacja",identyfikatorOperacji:wpis=>wpis?.operationId,
-      eventisIdPoczatkowyOperacji:wpis=>wpis.eventisIdAtStart,getEventisTitle:()=>stan.eventisTitle,terminyOperacji:()=>[termin],getExistingTerms:()=>[termin],existingKey:terminy.existingKey,odswiezKolejke:async()=>{}
+      eventisIdPoczatkowyOperacji:wpis=>wpis.eventisIdAtStart,getEventisTitle:()=>stan.eventisTitle,terminyOperacji:()=>[termin],getExistingTerms:()=>[termin],
+      terminZapisanyZgodnie:(oczekiwany,zapisaneTerminy)=>zapisaneTerminy.some(wpis=>terminy.existingKey(wpis)===terminy.existingKey(oczekiwany)),odswiezKolejke:async()=>{}
     });
     await potwierdz("AUTO_SUCCESS_MARKER");
     assert.deepEqual(Array.from(zapisane,wpis=>[wpis.id,wpis.status]),zOperacja ? [["nowy","DONE"]] : []);
@@ -398,12 +399,10 @@ test("sesja event/add przechodzi do event/edit bez parametrów URL i zachowuje t
 });
 
 test("/company wyróżnia konkretny dopasowany termin na fioletowo", () => {
-  const klucz = `SEMPER|${element.normalizedTitle}`;
   const renderuj = odczytajFunkcje("../content/lista-eventis.js","function renderujTerminyPozycji","function wygladPozycji",{
-    stan:{organizacja:"SEMPER",kolejka:[element],preflight:{wyniki:{[klucz]:{reconciliation:terminy.scalPotwierdzeniaKolejki([termin],[element])}}}},
-    kluczRozstrzygniecia:()=>klucz,NARZEDZIA_KOLEJKI:kolejka,esc:String
+    stan:{organizacja:"SEMPER",kolejka:[element]},NARZEDZIA_KOLEJKI:kolejka,esc:String
   });
-  const wynik = renderuj({normalizedSourceTitle:element.normalizedTitle});
+  const wynik = renderuj({normalizedSourceTitle:element.normalizedTitle},terminy.scalPotwierdzeniaKolejki([termin],[element]).terms);
   assert.match(wynik,/esync-badge purple/);
   assert.match(wynik,/2026-10-05 → 2026-10-06/);
 });
@@ -421,14 +420,12 @@ test("porównanie aktualizuje ten sam obiekt zamiast kopiować termin do list wy
 });
 
 test("lista szkoleń pokazuje jeden wiersz dla kilku rekordów tego samego terminu", () => {
-  const klucz = `SEMPER|${element.normalizedTitle}`;
   const scalenie = terminy.scalPotwierdzeniaKolejki([termin],[element]);
   terminy.porownajPotwierdzoneTerminy(scalenie.terms,[]);
   const renderuj = odczytajFunkcje("../content/lista-eventis.js","function renderujTerminyPozycji","function wygladPozycji",{
-    stan:{organizacja:"SEMPER",kolejka:[element,{...element,id:"drugi"}],preflight:{wyniki:{[klucz]:{reconciliation:scalenie}}}},
-    kluczRozstrzygniecia:()=>klucz,NARZEDZIA_KOLEJKI:kolejka,esc:String
+    stan:{organizacja:"SEMPER",kolejka:[element,{...element,id:"drugi"}]},NARZEDZIA_KOLEJKI:kolejka,esc:String
   });
-  const wynik = renderuj({normalizedSourceTitle:element.normalizedTitle});
+  const wynik = renderuj({normalizedSourceTitle:element.normalizedTitle},scalenie.terms);
   assert.equal((wynik.match(/2026-10-05/g)||[]).length,1);
   assert.match(wynik,/Brakuje w Eventis/);
 });

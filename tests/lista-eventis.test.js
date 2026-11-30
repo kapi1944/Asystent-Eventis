@@ -425,7 +425,7 @@ test("seria zachowuje identyfikatory kolejki i wygasa po dwóch godzinach", () =
 test("Pomiń termin w kafelku zmienia tylko jego status i renderuje ponownie", async () => {
   const kod = fs.readFileSync(path.join(__dirname,"..","content","lista-eventis.js"),"utf8");
   const poczatek = kod.indexOf("    for (const przycisk of $$('[data-queue-skip],[data-queue-restore]')");
-  const koniec = kod.indexOf('    $("#esync-otworz-karty")',poczatek);
+  const koniec = kod.indexOf("    $$('[data-preflight-skip]')",poczatek);
   assert.ok(poczatek >= 0 && koniec > poczatek);
   const elementy = [
     {id:"A",organization:"SEMPER",status:"PENDING",title:"Prawo pracy",normalizedTitle:"prawo-pracy",recordKey:"a",recordStatus:"CONFIRMED",start:"2026-11-20",end:"2026-11-21",city:"Warszawa"},

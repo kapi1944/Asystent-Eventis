@@ -22,9 +22,13 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
 
   async function przygotuj(tryb = "edit", opcje = {}) {
     const strona = await przegladarka.newPage();
-    await strona.route("**/*",trasa => trasa.abort());
-    await strona.setContent(pliki.readFileSync(sciezki.resolve(__dirname,'fixtures/eventis-natywne-dodawanie.html'),'utf8'));
+    const adresFormularza = "https://eventis.pl/event/" + (tryb === "add" ? "add" : "edit/123");
+    await strona.route("**/*",trasa => trasa.request().url() === adresFormularza && trasa.request().isNavigationRequest()
+      ? trasa.fulfill({contentType:"text/html; charset=utf-8",body:pliki.readFileSync(sciezki.resolve(__dirname,'fixtures/eventis-natywne-dodawanie.html'),'utf8')})
+      : trasa.abort());
+    await strona.goto(adresFormularza);
     await strona.addStyleTag({path:sciezki.resolve(__dirname,"../content/eventis.css")});
+    await strona.addStyleTag({path:sciezki.resolve(__dirname,"../content/akcja-panelu.css")});
     for (const nazwa of ["wyszukiwanie","terminy","arkusz","kolejka-eventis","operacje-eventis","lista-eventis","mapowania-wydarzen-eventis","otwieranie-wydarzen-eventis","opisy-semper","pola-rich-text"]) {
       await strona.addScriptTag({path:sciezki.resolve(__dirname,`../shared/${nazwa}.js`)});
     }
@@ -33,7 +37,9 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
       const PAGE_LOAD_ID = "strona-testowa";
       const PAGE_LOADED_AT = Date.now();
       const VERSION = "test";
-      const REGIONS = {Warszawa:7,Kraków:6,Gdańsk:11,Zakopane:6};
+      const REGIONS = {Warszawa:7,Kraków:6,Gdańsk:11,Zakopane:6,Poznań:15,Wrocław:1};
+      const KLUCZ_OCZEKUJACEGO_ZAPISU = "oczekujacy-zapis-test";
+      const KLUCZ_ZAMKNIECIA_PO_ZAPISIE = "zamkniecie-po-zapisie-test";
       const NARZEDZIA_WYSZUKIWANIA = NarzedziaWyszukiwaniaEventis;
       const NARZEDZIA_TERMINOW = NarzedziaTerminowEventis;
       const NARZEDZIA_ARKUSZA = NarzedziaArkuszaEventis;
@@ -57,14 +63,14 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
       const komunikaty = [];
       const toast = tekst => komunikaty.push(tekst);
       const sleep = () => Promise.resolve();
-      let trwaRozstrzyganieZapisu = false;
       const magazyn = {pendingOperations:{},eventisImportQueue:[],sheetOutbox:[]};
       const storageGet = async () => magazyn;
       const storageSet = async dane => Object.assign(magazyn,dane);
       const audit = async () => {};
       const state = {organization:"SEMPER",organizatorWydarzenia:"SEMPER",eventisId:MODE === "add" ? "new:test" : "123",eventisTitle:getEventisTitle(),
         tabId:17,settings:{},zapis:{saveState:"IDLE"},source:{url:"https://www.szkolenia-semper.pl/component/trainings/details/szkolenie,123.html"},
-        sourceTerms:[],missingTerms:[],eventisImportQueue:[],zapisaneTerminyEventis:[],przypisaneRecznieBiezacejKarty:[],mappingVerifiedThisSession:true};
+        sourceTerms:[],missingTerms:[],eventisImportQueue:[],zapisaneTerminyEventis:[],przypisaneRecznieBiezacejKarty:[],mappingVerifiedThisSession:true,
+        reczniePotwierdzoneTerminy:new Set(),bledyWprowadzania:new Map()};
       const chrome = {runtime:{sendMessage:async wiadomosc => {
         const kartaTestowa = async () => ({istnieje:true,url:location.href});
         if (wiadomosc.type === "CLAIM_PENDING_OPERATION") return NARZEDZIA_OPERACJI.uzyskajClaimOperacji({pobierz:async()=>magazyn.pendingOperations,zapisz:async dane=>{magazyn.pendingOperations=dane;},sprawdzKarte:kartaTestowa},{...wiadomosc.operation,tabId:state.tabId,heartbeatAt:new Date().toISOString()});
@@ -98,7 +104,8 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
         if (opcje.tylkoPuste && pole.value.trim()) return {ok:true,pominieto:true};
         setValue(pole,html);return {ok:true};
       };
-      ${fragment(kodFormularza,"  function getExistingTerms()","  function compareTerms()")}
+      ${fragment(kodFormularza,"  function getExistingTerms()","  function odciskFormularza()")}
+      ${fragment(kodFormularza,"  function odciskFormularza()","  function wykonajAkcjePanelu()")}
       ${fragment(kodFormularza,"  function pobierzPolaTerminu(","  async function uzupelnijDaneWydarzenia")}
       ${fragment(kodFormularza,"  async function uzupelnijDaneWydarzenia(","  function przygotujTerminDoKolejki")}
       ${fragment(kodFormularza,"  function przygotujTerminDoKolejki(","  function czyTrwaZapis()")}
@@ -108,29 +115,27 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
       ${fragment(kodFormularza,"  function dopasowaniaKolejkiDoBiezacegoTytulu","  function deconfirmedExistingMatches")}
       ${fragment(kodFormularza,"  function statusyBiezacejKarty","  async function renderOutboxStatus")}
       ${fragment(kodFormularza,"  function renderujPrzyciskKolejki","  function bindUI()")}
-      ${fragment(kodFormularza,"  function renderTerm(","  function przelaczRecznePotwierdzenie")}
+      ${fragment(kodFormularza,"  function renderujAkcjeTerminu(","  function renderMappingCard()")}
       ${fragment(kodFormularza,"  function bindUI()","  function observeTitleChanges()")}
-      ${fragment(kodFormularza,"  async function confirmPendingSaved","  async function oznaczNieudanyZapis")}
+      ${fragment(kodFormularza,"  let obserwatorZapisu","  async function queueExistingTerms()")}
       ${fragment(kodListy,"  async function zweryfikujReczneOgloszenie","  async function zapiszRozstrzygniecie")}
-      const stan = {organizacja:"SEMPER",kolejka:[],preflight:{wyniki:{}},skanowanie:{},rekordy:[],reczneAdresySemper:{}};
+      const stan = {organizacja:"SEMPER",kolejka:[],preflight:{wyniki:{}},skanowanie:{},skanyPozycji:{},rekordy:[],reczneAdresySemper:{}};
       const kluczRozstrzygniecia = wpis => wpis.organization + '|' + wpis.normalizedSourceTitle;
       const aktualneRozstrzygniecie = wpis => wpis;
       const liczbyTerminow = () => ({potwierdzone:1,odpotwierdzone:0});
       const potwierdzoneTerminyTytulu = () => [];
       ${fragment(kodListy,"  async function sprawdzTerminyWydarzenia","  async function uruchomPreflight").replace("location.origin",'"https://eventis.pl"')}
-      ${fragment(kodListy,"  function renderujPreflight","  function renderujWyniki()")}
+      ${fragment(kodListy,"  function renderujPreflight","  function renderujWyniki(").replace("location.origin",'"https://eventis.pl"')}
       const czyTerminPotwierdzony = termin => termin.effectiveConfirmed ?? termin.confirmedOnSemper ?? termin.confirmed;
       const renderujWeryfikacjeOtwartejKarty = () => '';
       const renderujAkcjeZrodla = () => '<div id="zrodlo-testowe" class="esync-card">Źródło szkolenia</div>';
       const renderMappingCard = () => '';
-      const renderTermsCard = () => '';
-      const renderPendingCard = () => '';
+      ${fragment(kodFormularza,"  function renderTermsCard()","  function renderManualCard()")}
       const renderujBiezaceOgloszenie = () => '';
-      ${fragment(kodFormularza,"  async function onAddMissing()","  async function switchOrganization")}
-      const compareTerms = () => {state.missingTerms=state.sourceTerms.filter(termin => !getExistingTerms().some(wpis => existingKey(wpis) === existingKey(termin)));};
+      ${fragment(kodFormularza,"  async function onAddMissing(","  async function switchOrganization")}
       const queueExistingTerms = () => {};
       const renderOutboxStatus = () => {};
-      const wykonajAkcjePanelu = () => {};
+      ${fragment(kodFormularza,"  function wykonajAkcjePanelu()","  function setValue(")}
       let liczbaFormularzy = 0;
       let opoznienieFormularza = 0;
       let opoznieniePol = 0;
@@ -149,7 +154,7 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
           '<textarea name="eventDate['+numer+'][online_description]"></textarea>' +
           '<input name="eventDate['+numer+'][prices][0][price_name]">' +
           '<input name="eventDate['+numer+'][info]"><input name="eventDate['+numer+'][city]">' +
-          '<select name="eventDate['+numer+'][region_id]"><option value=""></option><option value="7">Mazowieckie</option><option value="6">Małopolskie</option></select>' +
+          '<select name="eventDate['+numer+'][region_id]"><option value=""></option><option value="7">Mazowieckie</option><option value="6">Małopolskie</option><option value="11">Pomorskie</option><option value="15">Wielkopolskie</option><option value="1">Dolnośląskie</option></select>' +
           '<select id="price_contains_materials_type_select_'+numer+'_0"><option value="1">Online</option><option value="2">Druk</option></select>' +
           Array.from({length:12},(_,indeks) => '<input type="checkbox" class="event_price_contains" value="'+(indeks+1)+'">').join('');
         $('#terminy').appendChild(wiersz);
@@ -699,7 +704,7 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
   await podtesty.test("podwójny import źródła i kliknięcie kolejki nie uruchamiają równoległego dodawania",async () => {
     const strona = await przygotuj();
     await strona.evaluate(async () => {
-      state.sourceTerms.forEach(termin => termin.confirmedOnSemper=true);
+      state.sourceTerms = state.sourceTerms.map(termin => ({...termin,start:termin.start.replace('11-','12-'),end:termin.end.replace('11-','12-'),confirmedOnSemper:true}));
       opoznienieFormularza=50;
       await Promise.all([onAddMissing(),onAddMissing(),wprowadzTerminyZKolejki()]);
     });
@@ -855,13 +860,13 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
       state.reczniePotwierdzoneTerminy=new Set();
       $('#esync-root').innerHTML=renderTerm(state.sourceTerms[0],'waiting');
     });
-    const etykieta=strona.locator('.esync-porownanie-terminu .esync-badge').filter({hasText:'EVENTIS:'});
+    const etykieta=strona.locator('.esync-porownanie-terminu .esync-badge').filter({hasText:'Wprowadzono do formularza'});
     asercje.equal(await etykieta.getAttribute('class'),'esync-badge yellow');
-    asercje.match(await etykieta.innerText(),/zapis niepotwierdzony/);
+    asercje.equal(await etykieta.innerText(),'Wprowadzono do formularza');
     await strona.close();
   });
 
-  await podtesty.test("przycisk: tylko fiolet, zero dla potwierdzonych na źródle, ładowanie, hover i focus",async () => {
+  await podtesty.test("przycisk zbiorczy kolejki uwzględnia potwierdzenie na źródle, ładowanie, hover i focus",async () => {
     const strona = await przygotuj();
     const przycisk=strona.locator('#esync-add-queue-terms');
     asercje.equal(await przycisk.evaluate(element=>getComputedStyle(element).backgroundColor),'rgb(147, 51, 234)');
@@ -872,12 +877,11 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
     await przycisk.focus();
     asercje.equal(await przycisk.evaluate(element=>getComputedStyle(element).outlineStyle),'solid');
     await strona.evaluate(()=>{state.sourceTerms.forEach(termin=>termin.confirmedOnSemper=true);render();});
-    asercje.equal(await przycisk.isDisabled(),true);
-    asercje.equal(await przycisk.innerText(),'Wprowadź terminy z kolejki (0)');
-    asercje.equal(await przycisk.evaluate(element=>getComputedStyle(element).backgroundColor),'rgb(226, 232, 240)');
+    asercje.equal(await przycisk.isDisabled(),false);
+    asercje.equal(await przycisk.innerText(),'Wprowadź terminy z kolejki (3)');
     await strona.evaluate(()=>{state.sourceTerms[1].confirmedOnSemper=false;render();});
     asercje.equal(await przycisk.isDisabled(),false);
-    asercje.equal(await przycisk.innerText(),'Wprowadź terminy z kolejki (1)');
+    asercje.equal(await przycisk.innerText(),'Wprowadź terminy z kolejki (3)');
     asercje.equal(await przycisk.getAttribute('class'),'esync-btn esync-przycisk-kolejki purple');
     await strona.evaluate(()=>{state.trwaWprowadzanieKolejki=true;render();});
     asercje.equal(await przycisk.isDisabled(),true);
@@ -887,15 +891,180 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
     await strona.close();
   });
 
-  await podtesty.test("kliknięcie kolejki pomija terminy już potwierdzone na źródle",async () => {
+  await podtesty.test("kliknięcie kolejki obejmuje także terminy potwierdzone na źródle",async () => {
     const strona = await przygotuj();
     await strona.evaluate(()=>{state.sourceTerms[0].confirmedOnSemper=true;render();});
     await strona.locator('#esync-add-queue-terms').click();
     await strona.waitForFunction(()=>state.status==='FORM_FILLED');
-    asercje.deepEqual(await strona.evaluate(()=>magazyn.eventisImportQueue.map(wpis=>wpis.status)),['PENDING','WAITING_FOR_SAVE','WAITING_FOR_SAVE']);
+    asercje.deepEqual(await strona.evaluate(()=>magazyn.eventisImportQueue.map(wpis=>wpis.status)),['WAITING_FOR_SAVE','WAITING_FOR_SAVE','WAITING_FOR_SAVE']);
     asercje.equal(await strona.locator('#esync-add-queue-terms').innerText(),'Wprowadź terminy z kolejki (0)');
     asercje.equal(await strona.locator('#esync-add-queue-terms').isDisabled(),true);
-    asercje.equal(await strona.locator('[id^="li_eventdate_"]').count(),2);
+    asercje.equal(await strona.locator('[id^="li_eventdate_"]').count(),3);
+    await strona.close();
+  });
+
+  await podtesty.test("SEMPER 567: dwie akcje indywidualne, obie operacje zbiorcze i ponowienie zapisu",async () => {
+    const strona = await przygotuj();
+    const podobienstwo = await strona.evaluate(() => {
+      const tytul = "Książka Obiektu Budowlanego i Cyfrowa Książka Obiektu Budowlanego (KOB i c-KOB) w praktyce.";
+      const tytulEventis = tytul.replace("c-KOB","ewidencja");
+      $('[name="event[title]"]').value = state.eventisTitle = tytulEventis;
+      const dane = [[7,"Online",890,true],[7,"Poznań",990,true],[7,"Wrocław",990,false],[14,"Gdańsk",990,true],[15,"Warszawa",990,true]];
+      const terminy = dane.map(([dzien,city,price,confirmed]) => {
+        const data = "2026-12-" + String(dzien).padStart(2,"0");
+        return {start:data,end:data,city,price,confirmed};
+      });
+      const adres = "https://www.szkolenia-semper.pl/component/trainings/details/szkolenie,567.html";
+      state.source = {id:"567",title:tytul,url:adres};
+      state.mapping = {sourceUrl:adres,sourceTitle:tytul};
+      state.sourceTerms = terminy;
+      state.eventisImportQueue = magazyn.eventisImportQueue = [];
+      const online = dodajNatywnyFormularz();
+      fillTerm(online,terminy[0]);
+      pobierzPolaTerminu(online).rekord.value = "321";
+      pobierzPolaTerminu(online).akcja.value = "update";
+      state.zapisaneTerminyEventis = getExistingTerms();
+      obserwujZmianyFormularza();
+      obserwujRecznyZapisFormularza();
+      window.zapisyTestowe = 0;
+      $("#eventForm").addEventListener("submit",zdarzenie => {zdarzenie.preventDefault();window.zapisyTestowe++;});
+      render();
+      return Math.round(titleSimilarity(tytulEventis,tytul)*100);
+    });
+    asercje.equal(podobienstwo,84);
+    const wiersz = (miasto,panel=strona) => panel.locator(".esync-porownanie-terminu").filter({hasText:miasto});
+    const przyciskZeZrodla = miasto => wiersz(miasto).locator("[data-wprowadz-ze-zrodla]");
+    const przyciskZKolejki = miasto => wiersz(miasto).locator("[data-wprowadz-z-kolejki]");
+    asercje.match(await strona.locator("#esync-add-queue-terms").innerText(),/\(0\)/);
+    asercje.match(await strona.locator("#esync-add-missing").innerText(),/\(3\)/);
+    asercje.equal(await wiersz("Wrocław").locator("[data-wprowadz-ze-zrodla],[data-wprowadz-z-kolejki]").count(),0);
+    await strona.evaluate(() => {
+      const tytul = state.source.title;
+      state.eventisImportQueue = magazyn.eventisImportQueue = state.sourceTerms.slice(0,4).map((termin,indeks) => ({
+        ...termin,id:"kolejka-567-"+indeks,recordKey:"rekord-567-"+indeks,organization:"SEMPER",
+        title:tytul,normalizedTitle:normalize(tytul),recordStatus:"CONFIRMED",
+        status:["COMPLETED_EXISTING","PENDING","PENDING","SKIPPED"][indeks]
+      }));
+      render();
+    });
+    asercje.equal(await przyciskZKolejki("Online").count(),0);
+    asercje.match(await wiersz("Online").innerText(),/Dodany w Eventis/);
+    asercje.equal(await przyciskZKolejki("Gdańsk").count(),0);
+    asercje.equal(await przyciskZeZrodla("Gdańsk").count(),0);
+    await strona.evaluate(() => {
+      state.eventisImportQueue = magazyn.eventisImportQueue = state.eventisImportQueue.slice(0,3);
+      state.mappingVerifiedThisSession = false;
+      render();
+    });
+    asercje.equal(await przyciskZKolejki("Poznań").count(),0);
+    await strona.evaluate(() => {state.mappingVerifiedThisSession=true;render();});
+    asercje.equal(await przyciskZKolejki("Poznań").innerText(),"TERMIN Z KOLEJKI");
+    asercje.equal(await przyciskZeZrodla("Poznań").count(),0);
+    asercje.equal(await przyciskZKolejki("Wrocław").innerText(),"TERMIN Z KOLEJKI");
+    asercje.match(await wiersz("Wrocław").innerText(),/nie oznacza go jeszcze jako potwierdzonego/);
+    asercje.equal(await przyciskZeZrodla("Gdańsk").innerText(),"Wprowadź termin");
+    asercje.match(await strona.locator("#esync-add-queue-terms").innerText(),/\(2\)/);
+    asercje.match(await strona.locator("#esync-add-missing").innerText(),/\(2\)/);
+
+    const panelBoczny = await przegladarka.newPage();
+    await panelBoczny.route("**/*",trasa=>trasa.abort());
+    await panelBoczny.setContent('<nav><button id="plywajacy">Panel pływający</button><span id="komunikat"></span></nav><aside id="esync-root"></aside>');
+    for (const arkusz of ["content/eventis.css","content/akcja-panelu.css","sidepanel.css"]) {
+      await panelBoczny.addStyleTag({path:sciezki.resolve(__dirname,"..",arkusz)});
+    }
+    const html = await strona.locator("#esync-root").innerHTML();
+    await panelBoczny.evaluate(widok => {
+      window.chrome={runtime:{sendMessage:async () => ({ok:true,html:widok,tryb:"boczny",wersja:1,skala:100,identyfikatorKarty:17,kontekst:"567",wartosci:[]})}};
+      window.setInterval=()=>0;
+    },html);
+    await panelBoczny.addScriptTag({path:sciezki.resolve(__dirname,"../sidepanel.js")});
+    for (const [panel,nazwa] of [[strona,"plywajacy"],[panelBoczny,"boczny"]]) {
+      await panel.locator("[data-wprowadz-z-kolejki]").first().waitFor();
+      for (const szerokosc of [320,360,390,768]) {
+        await panel.setViewportSize({width:szerokosc,height:1000});
+        for (const motyw of ["light","dark"]) {
+          await panel.emulateMedia({colorScheme:motyw,reducedMotion:"reduce"});
+          for (const skala of [0.8,1,1.2]) {
+            const wynik = await panel.locator("#esync-root").evaluate((korzen,skala) => {
+              korzen.style.setProperty("--esync-skala",String(skala));
+              return Array.from(korzen.querySelectorAll("[data-wprowadz-z-kolejki],[data-wprowadz-ze-zrodla]"),przycisk => {
+                const styl = getComputedStyle(przycisk);
+                const wymiary = przycisk.getBoundingClientRect();
+                const wiersz = przycisk.closest(".esync-porownanie-terminu").getBoundingClientRect();
+                return {zmiescilSie:wymiary.width > 0 && wymiary.left >= wiersz.left && wymiary.right <= wiersz.right && wymiary.right <= innerWidth,
+                  kolor:styl.backgroundColor,tekst:styl.color,pelnyTekst:przycisk.scrollWidth <= przycisk.clientWidth + 1};
+              });
+            },skala);
+            asercje.equal(wynik.length,4);
+            asercje.deepEqual(wynik.map(wpis=>wpis.kolor),["rgb(147, 51, 234)","rgb(147, 51, 234)","rgb(20, 122, 54)","rgb(20, 122, 54)"]);
+            asercje.ok(wynik.every(wpis => wpis.zmiescilSie && wpis.pelnyTekst && wpis.tekst === "rgb(255, 255, 255)"),`${nazwa}, ${szerokosc}px, ${motyw}, ${skala}`);
+          }
+          if (process.env.EVENTIS_ZRZUTY_TERMINOW && szerokosc === 390) {
+            await panel.locator("#esync-root").evaluate(korzen => {korzen.style.setProperty("--esync-skala","1");});
+            await wiersz("Poznań",panel).scrollIntoViewIfNeeded();
+            await panel.locator("#esync-root").screenshot({path:sciezki.join(process.env.EVENTIS_ZRZUTY_TERMINOW,`terminy-567-${nazwa}-${motyw}.png`)});
+          }
+        }
+      }
+    }
+    await panelBoczny.close();
+
+    await strona.evaluate(() => {
+      window.odrzucCeneTestowa = zdarzenie => {
+        if (zdarzenie.target.name.endsWith("[price]")) zdarzenie.target.value = "";
+      };
+      $("#terminy").addEventListener("input",window.odrzucCeneTestowa);
+    });
+    await przyciskZeZrodla("Gdańsk").click();
+    await strona.waitForFunction(() => !state.trwaDodawanieZrodla && state.bledyWprowadzania.size === 1);
+    asercje.equal(await przyciskZeZrodla("Gdańsk").innerText(),"Ponów próbę");
+    asercje.equal(await strona.evaluate(() => Object.keys(magazyn.pendingOperations).length),0);
+    await strona.evaluate(() => $("#terminy").removeEventListener("input",window.odrzucCeneTestowa));
+    await przyciskZeZrodla("Gdańsk").click();
+    await strona.waitForFunction(() => !state.trwaDodawanieZrodla && state.pendingOperation?.expectedTerms.length === 1);
+    asercje.match(await wiersz("Gdańsk").innerText(),/Wprowadzono do formularza/);
+    asercje.equal(await przyciskZeZrodla("Gdańsk").count(),0);
+    const identyfikator = await strona.evaluate(() => state.pendingOperation.operationId);
+
+    await strona.evaluate(() => {
+      const poznan = state.eventisImportQueue.find(wpis => wpis.city === "Poznań");
+      poznan.status = "ERROR";
+      poznan.errorMessage = "Poprzednie wprowadzenie zakończyło się błędem.";
+      render();
+    });
+    asercje.equal(await przyciskZKolejki("Poznań").innerText(),"Ponów próbę");
+    await przyciskZKolejki("Poznań").evaluate(przycisk => {przycisk.click();przycisk.click();});
+    asercje.equal(await przyciskZKolejki("Poznań").innerText(),"Wprowadzanie…");
+    await strona.waitForFunction(() => !state.trwaWprowadzanieKolejki && state.pendingOperation?.expectedTerms.length === 2);
+    asercje.match(await wiersz("Poznań").innerText(),/Wprowadzono do formularza/);
+    asercje.match(await strona.locator("#esync-add-queue-terms").innerText(),/\(1\)/);
+    await strona.locator("#esync-add-queue-terms").click();
+    await strona.waitForFunction(() => !state.trwaWprowadzanieKolejki && state.pendingOperation?.expectedTerms.length === 3);
+    await strona.locator("#esync-add-missing").click();
+    await strona.waitForFunction(() => !state.trwaDodawanieZrodla && state.pendingOperation?.expectedTerms.length === 4);
+    asercje.equal(await strona.evaluate(() => state.pendingOperation.operationId),identyfikator);
+    asercje.equal(await strona.evaluate(() => state.mapping.sourceUrl.endsWith("567.html") && state.mappingVerifiedThisSession),true);
+    asercje.deepEqual(await strona.evaluate(() => getExistingTerms().map(termin => [termin.start,termin.end,termin.city,termin.price])),[
+      ["2026-12-07","2026-12-07","Online",890],["2026-12-14","2026-12-14","Gdańsk",990],["2026-12-07","2026-12-07","Poznań",990],
+      ["2026-12-07","2026-12-07","Wrocław",990],["2026-12-15","2026-12-15","Warszawa",990]
+    ]);
+    asercje.deepEqual(await strona.evaluate(() => magazyn.eventisImportQueue.map(wpis=>wpis.status)),["COMPLETED_EXISTING","WAITING_FOR_SAVE","WAITING_FOR_SAVE"]);
+    asercje.equal(await strona.evaluate(() => window.zapisyTestowe),0);
+    await strona.evaluate(() => document.body.insertAdjacentHTML("beforeend",'<div>Dane wydarzenia zaktualizowane.</div>'));
+    await strona.locator("#esync-panel-action").click();
+    await strona.waitForFunction(() => window.zapisyTestowe === 1);
+    await strona.evaluate(() => document.body.insertAdjacentHTML("beforeend",'<div id="blad-zapisu" role="alert">Nie udało się zapisać wydarzenia.</div>'));
+    await strona.waitForFunction(() => state.zapis.saveState === "EXPLICIT_ERROR" && state.pendingOperation?.status === "WAITING_FOR_SAVE");
+    asercje.match(await strona.locator("#esync-root").innerText(),/Eventis nie zapisał zmian/);
+    asercje.deepEqual(await strona.evaluate(() => magazyn.eventisImportQueue.map(wpis=>wpis.status)),["COMPLETED_EXISTING","WAITING_FOR_SAVE","WAITING_FOR_SAVE"]);
+    await strona.evaluate(() => $("#blad-zapisu").remove());
+    await strona.locator("#esync-panel-action").click();
+    await strona.waitForFunction(() => window.zapisyTestowe === 2);
+    await strona.evaluate(() => document.body.insertAdjacentHTML("beforeend",'<div>Dane wydarzenia zaktualizowane.</div>'));
+    await strona.waitForFunction(() => state.status === "SAVED" && !state.pendingOperation);
+    asercje.equal(await strona.locator(".esync-porownanie-terminu .esync-badge.green").filter({hasText:"Dodany w Eventis"}).count(),5);
+    asercje.deepEqual(await strona.evaluate(() => magazyn.eventisImportQueue.map(wpis=>wpis.status)),["COMPLETED_EXISTING","DONE","DONE"]);
+    asercje.deepEqual(await strona.evaluate(() => magazyn.sheetOutbox.map(wpis=>wpis.term.city).sort()),["Gdańsk","Warszawa"]);
     await strona.close();
   });
 
@@ -910,7 +1079,7 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
         await strona.evaluate(({organizacja,statusZrodla,statusOgloszenia})=>{
           stan.organizacja=organizacja;stan.preflight.wyniki={};
           const pozycja={organization:organizacja,sourceTitle:'Prawo pracy',normalizedSourceTitle:'prawo pracy',status:statusOgloszenia,selectedCandidate:statusOgloszenia==='AUTO_MATCH'?{eventId:'123',title:'Prawo pracy',url:'https://eventis.pl/event/edit/123'}:null};
-          stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)]={statusZrodla,status:'UNVERIFIED'};
+          stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)]={statusZrodla,status:'UNVERIFIED',eventId:pozycja.selectedCandidate?.eventId || ''};
           $('#esync-root').innerHTML=renderujPozycjeSzkolenia(pozycja,0);
         },{organizacja,statusZrodla,statusOgloszenia});
         const znaczniki = strona.locator('.esync-pozycja-szkolenia > .esync-row > .esync-badge');
@@ -983,7 +1152,7 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
         window.fetch=async adres=>{sprawdzonoEventis=true;return {ok:true,url:adres,text:async()=>'<form id="eventForm"></form>'};};
         const pozycja={organization:'SEMPER',sourceTitle:getEventisTitle(),normalizedSourceTitle:normalize(getEventisTitle()),status:'AUTO_MATCH',selectedCandidate:{eventId:'123',url:'https://eventis.pl/event/edit/123'}};
         const wynik=await sprawdzTerminyWydarzenia(pozycja);
-        stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)]=wynik;
+        stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)]={...wynik,eventId:pozycja.selectedCandidate.eventId};
         $('#esync-root').innerHTML=renderujPozycjeSzkolenia(pozycja,0);
         return {statusZrodla:wynik.statusZrodla,sprawdzonoEventis};
       },awaria);
@@ -1029,7 +1198,7 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
         stan.kolejka = [element];
         stan.preflight.wyniki = {};
         const pozycja = {organization:"SEMPER",sourceTitle:tytul,normalizedSourceTitle:"zarzadzanie-projektami",status:"NOT_FOUND",selectedCandidate:null};
-        stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)] = {statusZrodla:"FOUND",status:"UNVERIFIED"};
+        stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)] = {statusZrodla:"FOUND",status:"UNVERIFIED",eventId:pozycja.selectedCandidate?.eventId || ""};
         $("#esync-root").innerHTML = '<div class="esync-body">' + renderujPozycjeSzkolenia(pozycja,0) + '</div>';
         const karta = $(".esync-pozycja-szkolenia");
         const pierwszeDziecko = karta.firstElementChild;
@@ -1057,7 +1226,8 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
           bodyClientWidth:body.clientWidth,
           kartaScrollWidth:karta.scrollWidth,
           kartaClientWidth:karta.clientWidth,
-          przyciski:Array.from(karta.querySelectorAll("button")).map(przycisk => przycisk.innerText.trim())
+          sekcjeZwiniete:Array.from(karta.querySelectorAll('[data-sekcja="opcje"],[data-sekcja="powiazanie"]')).every(sekcja => !sekcja.open),
+          przyciski:Array.from(karta.querySelectorAll("button")).map(przycisk => przycisk.textContent.trim())
         };
       },tytul);
       asercje.match(wynik.pierwszeDziecko,/esync-statusy-powiazania/);
@@ -1074,7 +1244,8 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
       asercje.ok(wynik.prostokatPrzycisku.right <= wynik.prostokatTerminu.right + 1,`${szerokosc}px: Pomiń poza kafelkiem`);
       asercje.ok(wynik.bodyScrollWidth <= wynik.bodyClientWidth + 1,`${szerokosc}px: poziome przewijanie ${wynik.bodyScrollWidth}/${wynik.bodyClientWidth}`);
       asercje.ok(wynik.kartaScrollWidth <= wynik.kartaClientWidth + 1,`${szerokosc}px: karta ${wynik.kartaScrollWidth}/${wynik.kartaClientWidth}`);
-      for (const nazwa of ["Pomiń ten tytuł","Utwórz nowe ogłoszenie","Wskaż istniejące ogłoszenie","Wyszukaj ponownie"]) {
+      asercje.equal(wynik.sekcjeZwiniete,true);
+      for (const nazwa of ["Pomiń ten tytuł","＋ Utwórz nowe ogłoszenie","Wskaż istniejące ogłoszenie","Wyszukaj ponownie"]) {
         asercje.ok(wynik.przyciski.includes(nazwa),`${szerokosc}px: brak ${nazwa}`);
       }
     }
@@ -1093,7 +1264,7 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
       const utworz = (status,opcje = {}) => {
         stan.preflight.wyniki = {};
         const pozycja = {organization:"SEMPER",sourceTitle:"Prawo pracy",normalizedSourceTitle:"prawo-pracy",status,...opcje};
-        stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)] = {statusZrodla:"FOUND",status:"UNVERIFIED"};
+        stan.preflight.wyniki[kluczRozstrzygniecia(pozycja)] = {statusZrodla:"FOUND",status:"UNVERIFIED",eventId:pozycja.selectedCandidate?.eventId || ""};
         $("#esync-root").innerHTML = '<div class="esync-body">' + renderujPozycjeSzkolenia(pozycja,0) + '</div>';
         const karta = $(".esync-pozycja-szkolenia");
         return {
@@ -1101,13 +1272,13 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
           opisy:Array.from(karta.querySelectorAll(".esync-small")).map(opis => opis.innerText),
           opisBrak:karta.textContent.includes("Nie znaleziono odpowiedniego ogłoszenia Eventis"),
           tytul:karta.querySelector(".esync-term-main")?.innerText || "",
-          przyciski:Array.from(karta.querySelectorAll("button")).map(przycisk => przycisk.innerText.trim())
+          przyciski:Array.from(karta.querySelectorAll("button")).map(przycisk => przycisk.textContent.trim())
         };
       };
       return {
         found:utworz("AUTO_MATCH",{selectedCandidate:{eventId:"123",url:"https://eventis.pl/event/edit/123"}}),
         ambiguous:utworz("AMBIGUOUS",{candidates:[{eventId:"1",title:"Prawo pracy",score:.8,url:"https://eventis.pl/event/edit/1"}]}),
-        createNew:utworz("NOT_FOUND",{manualStatus:"CREATE_NEW"})
+        createNew:utworz("NOT_FOUND",NARZEDZIA_LISTY.utworzNoweOgloszenieRozstrzygniecia({sourceTitle:"Prawo pracy"}))
       };
     });
     asercje.deepEqual(statusy.found.znaczniki.map(znacznik => znacznik.tekst),["SEMPER: znaleziono","EVENTIS: znaleziono"]);
@@ -1118,15 +1289,21 @@ test("regresje kolejki i kolorów w rzeczywistym DOM, bez połączeń sieciowych
     asercje.ok(statusy.ambiguous.opisy.includes("Wybierz właściwe wydarzenie Eventis."));
     asercje.deepEqual(statusy.createNew.znaczniki.map(znacznik => znacznik.tekst),["SEMPER: znaleziono","EVENTIS: wybrano utworzenie nowego ogłoszenia"]);
     asercje.match(statusy.createNew.znaczniki[1].klasa,/red/);
-    asercje.ok(statusy.createNew.opisy.includes("Wybrano utworzenie nowego ogłoszenia."));
+    asercje.ok(statusy.createNew.opisy.includes("Wybrano utworzenie nowego ogłoszenia"));
     for (const karta of Object.values(statusy)) {
       asercje.equal(karta.opisBrak,false);
       asercje.equal(karta.tytul,"Prawo pracy");
+    }
+    for (const karta of [statusy.found,statusy.ambiguous]) {
       asercje.ok(karta.przyciski.includes("Sprawdź ponownie"));
       asercje.ok(karta.przyciski.includes("Zmień przypisanie"));
     }
+    asercje.ok(statusy.createNew.przyciski.includes("Otwórz formularz nowego ogłoszenia"));
+    asercje.ok(statusy.createNew.przyciski.includes("Cofnij wybór"));
+    asercje.equal(statusy.createNew.przyciski.includes("Sprawdź ponownie"),false);
+    asercje.equal(statusy.createNew.przyciski.includes("Zmień przypisanie"),false);
     asercje.ok(statusy.ambiguous.przyciski.includes("Pomiń ten tytuł"));
-    asercje.ok(statusy.ambiguous.przyciski.includes("Utwórz nowe ogłoszenie"));
+    asercje.ok(statusy.ambiguous.przyciski.includes("＋ Utwórz nowe ogłoszenie"));
     await strona.close();
   });
 });

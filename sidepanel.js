@@ -68,6 +68,29 @@
     return element.dataset.kluczKarty || element.querySelector('[data-queue-remove]')?.dataset.queueRemove;
   }
 
+  function odswiezZmienioneWyniki(html) {
+    const poprzedni = document.createElement("template");
+    const aktualny = document.createElement("template");
+    poprzedni.innerHTML = ostatniHtml;
+    aktualny.innerHTML = html;
+    const stareWyniki = poprzedni.content.querySelector(".esync-wyniki");
+    const noweWyniki = aktualny.content.querySelector(".esync-wyniki");
+    const widoczneWyniki = korzen.querySelector(".esync-wyniki");
+    if (!stareWyniki || !noweWyniki || !widoczneWyniki) return false;
+    const stare = Array.from(stareWyniki.children);
+    const nowe = Array.from(noweWyniki.children);
+    const widoczne = Array.from(widoczneWyniki.children);
+    if (stare.length !== nowe.length || stare.length !== widoczne.length
+      || stare.some((element,indeks) => element.dataset.kluczKarty !== nowe[indeks].dataset.kluczKarty)) return false;
+    stareWyniki.remove();
+    noweWyniki.remove();
+    if (!poprzedni.content.isEqualNode(aktualny.content)) return false;
+    nowe.forEach((element,indeks) => {
+      if (!element.isEqualNode(stare[indeks])) widoczne[indeks].replaceWith(element);
+    });
+    return true;
+  }
+
   async function zwinPozycje(element) {
     element.style.pointerEvents = "none";
     element.setAttribute("aria-hidden","true");
@@ -103,46 +126,52 @@
       komunikat.textContent = widok.komunikat || "";
       const skala = typeof widok.skala === "number" && Number.isFinite(widok.skala) ? Math.max(60,Math.min(140,widok.skala)) : 100;
       korzen.style.setProperty("--esync-skala",String(skala / 100));
+      let zapisPrzewiniecia;
       if (widok.html !== ostatniHtml || identyfikatorKarty !== widok.identyfikatorKarty) {
-        const przewiniecie = window.scrollY;
-        const przewiniecieListy = korzen.querySelector(".esync-body")?.scrollTop || 0;
+        const staraLista = korzen.querySelector(".esync-body");
         const aktywny = document.activeElement;
         const taSamaKarta = identyfikatorKarty === widok.identyfikatorKarty;
+        const gora = staraLista?.getBoundingClientRect().top;
+        const kotwica = taSamaKarta ? Array.from(staraLista?.querySelectorAll("[data-klucz-karty]") || [])
+          .find(element => element.getBoundingClientRect().bottom > gora) : null;
+        zapisPrzewiniecia = {
+          okno:window.scrollY,lista:staraLista?.scrollTop || 0,klucz:kotwica?.dataset.kluczKarty,
+          przesuniecie:kotwica ? kotwica.getBoundingClientRect().top - gora : 0
+        };
         const aktywnyId = taSamaKarta && korzen.contains(aktywny)
           ? aktywny.id || aktywny.closest("summary")?.parentElement.id : "";
-        const selektorPozycji = "[data-klucz-karty],.esync-termin-kolejki,.esync-import-row";
-        const poprzedniePozycje = Array.from(korzen.querySelectorAll(selektorPozycji));
-        korzen.innerHTML = widok.html;
-        const nowePozycje = Array.from(korzen.querySelectorAll(selektorPozycji));
-        const znajdzPozycje = element => nowePozycje.find(nowy => nowy.matches(element.dataset.kluczKarty ? "[data-klucz-karty]" : element.matches(".esync-import-row") ? ".esync-import-row" : ".esync-termin-kolejki") && kluczPozycji(nowy) === kluczPozycji(element));
-        const znikajace = [];
-        if (taSamaKarta && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          for (const element of poprzedniePozycje) {
-            if (!kluczPozycji(element) || znajdzPozycje(element)) continue;
-            const karta = element.parentElement.closest("[data-klucz-karty]");
-            if (karta && !znajdzPozycje(karta)) continue;
-            const nastepny = Array.from(element.parentElement.children).slice(Array.from(element.parentElement.children).indexOf(element)+1).map(znajdzPozycje).find(Boolean);
-            const rodzic = nastepny?.parentElement || (karta ? znajdzPozycje(karta) : nowePozycje.find(nowy => nowy.matches(element.dataset.kluczKarty ? "[data-klucz-karty]" : ".esync-import-row"))?.parentElement);
-            if (!rodzic) continue;
-            const kopia = element.cloneNode(true);
-            kopia.setAttribute("aria-hidden","true");
-            kopia.inert = true;
-            kopia.style.overflow = "hidden";
-            rodzic.insertBefore(kopia,nastepny || null);
-            znikajace.push(kopia);
+        if (!taSamaKarta || !odswiezZmienioneWyniki(widok.html)) {
+          const selektorPozycji = "[data-klucz-karty],.esync-termin-kolejki,.esync-import-row";
+          const poprzedniePozycje = Array.from(korzen.querySelectorAll(selektorPozycji));
+          korzen.innerHTML = widok.html;
+          const nowePozycje = Array.from(korzen.querySelectorAll(selektorPozycji));
+          const znajdzPozycje = element => nowePozycje.find(nowy => nowy.matches(element.dataset.kluczKarty ? "[data-klucz-karty]" : element.matches(".esync-import-row") ? ".esync-import-row" : ".esync-termin-kolejki") && kluczPozycji(nowy) === kluczPozycji(element));
+          const znikajace = [];
+          if (taSamaKarta && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+            for (const element of poprzedniePozycje) {
+              if (!kluczPozycji(element) || znajdzPozycje(element)) continue;
+              const karta = element.parentElement.closest("[data-klucz-karty]");
+              if (karta && !znajdzPozycje(karta)) continue;
+              const nastepny = Array.from(element.parentElement.children).slice(Array.from(element.parentElement.children).indexOf(element)+1).map(znajdzPozycje).find(Boolean);
+              const rodzic = nastepny?.parentElement || (karta ? znajdzPozycje(karta) : nowePozycje.find(nowy => nowy.matches(element.dataset.kluczKarty ? "[data-klucz-karty]" : ".esync-import-row"))?.parentElement);
+              if (!rodzic) continue;
+              const kopia = element.cloneNode(true);
+              kopia.setAttribute("aria-hidden","true");
+              kopia.inert = true;
+              kopia.style.overflow = "hidden";
+              rodzic.insertBefore(kopia,nastepny || null);
+              znikajace.push(kopia);
+            }
+          }
+          if (znikajace.length) {
+            trwaZanikanie = true;
+            Promise.all(znikajace.map(zwinPozycje)).finally(() => { trwaZanikanie = false; odswiez(); });
           }
         }
         ostatniHtml = widok.html;
-        if (aktywnyId) {
+        if (aktywnyId && !aktywny.isConnected) {
           const odtworzony = korzen.querySelector(`#${CSS.escape(aktywnyId)}`);
           (aktywny.matches("summary") ? odtworzony?.querySelector(":scope > summary") : odtworzony)?.focus({preventScroll:true});
-        }
-        const lista = korzen.querySelector(".esync-body");
-        if (lista) lista.scrollTop = przewiniecieListy;
-        window.scrollTo(0,przewiniecie);
-        if (znikajace.length) {
-          trwaZanikanie = true;
-          Promise.all(znikajace.map(zwinPozycje)).finally(() => { trwaZanikanie = false; odswiez(); });
         }
       }
       wersja = widok.wersja;
@@ -157,6 +186,15 @@
         if (zapis?.zaznaczony !== undefined) element.checked = zapis.zaznaczony;
         if (zapis?.otwarty !== undefined && element.open !== zapis.otwarty) element.open = zapis.otwarty;
       });
+      if (zapisPrzewiniecia) {
+        const lista = korzen.querySelector(".esync-body");
+        if (lista) {
+          lista.scrollTop = zapisPrzewiniecia.lista;
+          const kotwica = zapisPrzewiniecia.klucz && lista.querySelector(`[data-klucz-karty="${CSS.escape(zapisPrzewiniecia.klucz)}"]`);
+          if (kotwica) lista.scrollTop += (kotwica.getBoundingClientRect().top - lista.getBoundingClientRect().top - zapisPrzewiniecia.przesuniecie) / (lista.currentCSSZoom || 1);
+        }
+        window.scrollTo(0,zapisPrzewiniecia.okno);
+      }
     } catch (blad) {
       if (biezacaRewizja !== rewizja) return;
       if (/Receiving end does not exist|Could not establish connection|Extension context invalidated/i.test(blad?.message || "")) {

@@ -118,15 +118,13 @@
       S.OCZEKUJE,"Poprzednia próba nie zapisała tego terminu w Eventis. Można bezpiecznie ponowić brakujące.");
     const sheetOutbox = [...(dane?.sheetOutbox || [])];
     const terminyZapisane = Array.isArray(wiadomosc.terminyZapisane) ? wiadomosc.terminyZapisane : [];
-    if (!operacja.skipSheetOutbox) {
-      for (const termin of terminyZapisane) {
-        const idem = `${operacja.organization}|${wiadomosc.eventisId}|${termin.start}|${termin.cityKey ?? String(termin.city || "").toLowerCase()}|${operacja.operator}`;
-        if (!sheetOutbox.some(wpis => wpis.idempotencyKey === idem && wpis.status !== "CANCELLED")) {
-          const {cityKey, ...term} = termin;
-          sheetOutbox.push({id:utworzOperationId(),idempotencyKey:idem,status:"PENDING_SHEET_MAPPING",createdAt:teraz,operator:operacja.operator,
-            organization:operacja.organization,eventisId:wiadomosc.eventisId,eventisTitle:wiadomosc.eventisTitle || operacja.eventisTitleAtStart || "",
-            term,sourceUrl:operacja.sourceUrl,verifiedBy:"saved-terms-read"});
-        }
+    for (const termin of terminyZapisane.filter(termin => !(termin.skipSheetOutbox ?? operacja.skipSheetOutbox))) {
+      const idem = `${operacja.organization}|${wiadomosc.eventisId}|${termin.start}|${termin.cityKey ?? String(termin.city || "").toLowerCase()}|${operacja.operator}`;
+      if (!sheetOutbox.some(wpis => wpis.idempotencyKey === idem && wpis.status !== "CANCELLED")) {
+        const {cityKey, skipSheetOutbox, ...term} = termin;
+        sheetOutbox.push({id:utworzOperationId(),idempotencyKey:idem,status:"PENDING_SHEET_MAPPING",createdAt:teraz,operator:operacja.operator,
+          organization:operacja.organization,eventisId:wiadomosc.eventisId,eventisTitle:wiadomosc.eventisTitle || operacja.eventisTitleAtStart || "",
+          term,sourceUrl:operacja.sourceUrl,verifiedBy:"saved-terms-read"});
       }
     }
     delete pendingOperations[wiadomosc.klucz];

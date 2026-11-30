@@ -5,7 +5,7 @@
   if (window.__EVENTIS_SYNC_V010__) return;
   window.__EVENTIS_SYNC_V010__ = true;
 
-  const VERSION = "0.1.0";
+  const VERSION = "0.2.1";
   const PAGE_LOAD_ID = crypto.randomUUID();
   const PAGE_LOADED_AT = Date.now();
   const MODE = location.pathname.startsWith("/event/edit") ? "edit" : "add";
@@ -94,6 +94,8 @@
     trwaWypelnianieOperacji: false,
     trwaWprowadzanieKolejki: false,
     trwaDodawanieZrodla: false,
+    wprowadzanyTermin: null,
+    bledyWprowadzania: new Map(),
     trwaRozpoznawanieNatywne: false,
     przerwijOperacje: false,
     blokadaOperacji: null,
@@ -367,7 +369,7 @@
     state.pendingLooksSaved = false;
     render();
     // Wcześniejsze próby (reload, inna karta, przekierowanie po zapisie) rozliczamy od razu odczytem zapisanych terminów.
-    if (!state.trwaWypelnianieOperacji) await przygotujStroneDoOperacji(false,{cicho:true}).catch(blad => console.warn("Eventis Sync: przygotowanie strony",blad));
+    if (!state.trwaWypelnianieOperacji) await przygotujStroneDoOperacji({cicho:true}).catch(blad => console.warn("Eventis Sync: przygotowanie strony",blad));
     if (identyfikatorKontekstu !== state.searchRequestId || state.organization !== org) return;
     await inspectPendingAfterReload();
     przywrocOczekujacyZapis();
@@ -929,7 +931,7 @@
 
   function compareTerms() {
     state.existingTerms = getExistingTerms();
-    const kolejka = dopasowaniaKolejkiDoBiezacegoTytulu().map(dopasowanie => dopasowanie.element);
+    const kolejka = dopasowaniaKolejkiDoBiezacegoTytulu(true).map(dopasowanie => dopasowanie.element);
     const tytulGrupy = state.weryfikacjaOtwartejKarty?.task?.normalizedSourceTitle || normalize(state.eventisTitle);
     kolejka.push(...state.eventisImportQueue.filter(element => element.recordStatus === "DECONFIRMED" && element.organization === state.organization && element.normalizedTitle === tytulGrupy && !kolejka.some(przypisany => przypisany.id === element.id)));
     const scalenie = NARZEDZIA_TERMINOW.scalPotwierdzeniaKolejki(state.sourceTerms,kolejka,state.reczniePotwierdzoneTerminy);
@@ -1005,17 +1007,23 @@
   }
 
   function obserwujRecznyZapisFormularza() {
-    $("#eventForm")?.addEventListener("submit",() => {
+    $("#eventForm")?.addEventListener("submit",zdarzenie => {
+      if (state.trwaWprowadzanieKolejki || state.trwaDodawanieZrodla) {
+        zdarzenie.preventDefault();
+        return toast("Trwa wypełnianie formularza. Poczekaj na zakończenie.");
+      }
       rozpocznijOczekiwanieNaZapis();
       // Natywny zapis Eventis: oznaczenie w pracowniku przetrwa przekierowanie do /company.
       const operacja = state.pendingOperation;
-      if (operacja?.status === "WAITING_FOR_SAVE") chrome.runtime.sendMessage({type:"OZNACZ_WYSLANIE_ZAPISU",
-        klucz:kluczStorageOperacji(operacja),identyfikatorOperacji:identyfikatorOperacji(operacja)}).catch(() => {});
+      if (operacja?.status === "WAITING_FOR_SAVE") {
+        oznaczenieRecznegoZapisu = chrome.runtime.sendMessage({type:"OZNACZ_WYSLANIE_ZAPISU",
+          klucz:kluczStorageOperacji(operacja),identyfikatorOperacji:identyfikatorOperacji(operacja)}).catch(() => {});
+      }
     },true);
   }
 
   async function zapiszFormularzZPanelu(wymusZapis = false) {
-    if (state.trwaWypelnianieOperacji) return toast("Trwa wypełnianie formularza. Poczekaj na zakończenie.");
+    if (state.trwaWprowadzanieKolejki || state.trwaDodawanieZrodla) return toast("Trwa wypełnianie formularza. Poczekaj na zakończenie.");
     if (!NARZEDZIA_OPERACJI.czyMoznaRozpoczacZapis(state.zapis,state.trwaRozpoczynanieZapisu)) return;
     if (!state.formularzZmieniony && !wymusZapis) return;
     const formularz = $("#eventForm");
@@ -1682,10 +1690,13 @@
       end:termin.end,
       city:termin.city,
       price:termin.price,
+      ...(termin.vatRate == null ? {} : {vatRate:termin.vatRate}),
+      ...(termin.priceType === "gross" || /brutto/i.test(termin.rawText || "") ? {priceType:"gross"} : {}),
       confirmationSource:termin.confirmationSource || (termin.confirmedOnSemper ? "source" : termin.confirmedByQueue ? "queue" : termin.confirmedManually ? "manual" : null),
       confirmedOnSemper:!!termin.confirmedOnSemper,
       confirmedByQueue:!!termin.confirmedByQueue,
-      confirmedManually:!!termin.confirmedManually
+      confirmedManually:!!termin.confirmedManually,
+      ...(termin.skipSheetOutbox == null ? {} : {skipSheetOutbox:termin.skipSheetOutbox})
     };
   }
 
@@ -1729,11 +1740,11 @@
   }
 
   async function uzyskajClaimOperacji(operacja) {
-    if (czyMoznaKontynuowacOperacje(state.pendingOperation,operacja.queueItemIds.length > 0)) {
+    if (czyMoznaKontynuowacOperacje(state.pendingOperation)) {
       const { pendingOperations = {} } = await storageGet(["pendingOperations"]);
       const aktualna = pendingOperations[kluczStorageOperacji(state.pendingOperation)];
       if (identyfikatorOperacji(aktualna) === identyfikatorOperacji(state.pendingOperation)
-        && czyMoznaKontynuowacOperacje(aktualna,operacja.queueItemIds.length > 0)) {
+        && czyMoznaKontynuowacOperacje(aktualna)) {
         state.pendingOperation=aktualna;
         return {ok:true,operacja:aktualna};
       }
@@ -1741,7 +1752,7 @@
     let wynik = await chrome.runtime.sendMessage({type:"CLAIM_PENDING_OPERATION",operation:operacja});
     if (!wynik.ok && wynik.code === "OPERATION_NEEDS_RECONCILE") {
       // Wcześniejsza próba nie trwa: rozliczamy ją odczytem zapisanych terminów i ponawiamy raz.
-      if (await przygotujStroneDoOperacji(operacja.queueItemIds.length > 0,{queueItemIds:operacja.queueItemIds,pominSprawdzenieZapisu:true}))
+      if (await przygotujStroneDoOperacji({queueItemIds:operacja.queueItemIds}))
         wynik = await chrome.runtime.sendMessage({type:"CLAIM_PENDING_OPERATION",operation:operacja});
     }
     if (!wynik.ok) {
@@ -1797,7 +1808,7 @@
    * Przygotowanie strony przed wypełnieniem: rozlicza porzucone/zakończone próby, a blokuje wyłącznie przy
    * rzeczywiście równoległej modyfikacji. Zwraca true, gdy można bezpiecznie dodać brakujące terminy.
    */
-  async function przygotujStroneDoOperacji(zKolejki = false, {queueItemIds = [],cicho = false} = {}) {
+  async function przygotujStroneDoOperacji({queueItemIds = [],cicho = false} = {}) {
     if (MODE !== "edit" || !state.organization || !/^\d+$/.test(String(state.eventisId))) return true;
     const odpowiedz = await chrome.runtime.sendMessage({type:"SPRAWDZ_OPERACJE_STRONY",organization:state.organization,
       eventisId:state.eventisId,pageLoadId:PAGE_LOAD_ID,queueItemIds,operationScopeKey:kluczClaimuBiezacegoFormularza()});
@@ -1806,7 +1817,7 @@
     let rozliczono = 0;
     for (const wpis of odpowiedz.operacje || []) {
       const {klucz,operacja,decyzja,powod} = wpis;
-      if (operacja.createdPageLoadId === PAGE_LOAD_ID && czyMoznaKontynuowacOperacje(operacja,zKolejki)) continue;
+      if (czyMoznaKontynuowacOperacje(operacja)) continue;
       if (decyzja === "BLOKADA") { ustawBlokadeOperacji(wpis); render(); if (!cicho) toast(komunikatOdmowyOperacji(wpis)); return false; }
       const aktywnosc = NARZEDZIA_OPERACJI.czasAktywnosci(operacja);
       if (operacja.tabId !== state.tabId && Number.isFinite(aktywnosc) && aktywnosc > PAGE_LOADED_AT) {
@@ -1844,11 +1855,17 @@
     if (pendingOperations[key]?.operationId !== operacja.operationId) {
       throw new Error("Operacja importu utraciła ownership przed potwierdzeniem formularza.");
     }
+    const poprzednia = pendingOperations[key];
+    const poprzednieTerminy = poprzednia.status === "WAITING_FOR_SAVE" ? terminyOperacji(poprzednia) : [];
+    const oczekiwaneTerminy = unikalneTerminy([
+      ...terms.map(termin => ({...termin,skipSheetOutbox:queueItemIds.length > 0})),
+      ...poprzednieTerminy.map(termin => ({...termin,skipSheetOutbox:termin.skipSheetOutbox ?? !!poprzednia.skipSheetOutbox}))
+    ]).map(przygotujTerminDoKolejki);
     const potwierdzona = {
       ...pendingOperations[key],
-      expectedTerms:unikalneTerminy([...(operacja.status === "WAITING_FOR_SAVE" ? terminyOperacji(operacja) : []),...terms]).map(przygotujTerminDoKolejki),
-      queueItemIds:[...new Set([...(operacja.status === "WAITING_FOR_SAVE" ? operacja.queueItemIds || [] : []),...queueItemIds])],
-      skipSheetOutbox:queueItemIds.length>0,
+      expectedTerms:oczekiwaneTerminy,
+      queueItemIds:[...new Set([...(poprzednia.status === "WAITING_FOR_SAVE" ? poprzednia.queueItemIds || [] : []),...queueItemIds])],
+      skipSheetOutbox:oczekiwaneTerminy.every(termin => termin.skipSheetOutbox),
       status:"WAITING_FOR_SAVE",
       filledAt:new Date().toISOString()
     };
@@ -1868,10 +1885,11 @@
       || ["PREPARING_SAVE","SUBMITTING","WAITING_FOR_EVENTIS"].includes(state.zapis?.saveState);
   }
 
-  function czyMoznaKontynuowacOperacje(operacja,zKolejki) {
+  function czyMoznaKontynuowacOperacje(operacja) {
     return !!operacja && !czyTrwaZapis() && operacja.status === "WAITING_FOR_SAVE"
-      && operacja.createdPageLoadId === PAGE_LOAD_ID && operacja.organization === state.organization
-      && operacja.sourceUrl === (state.source?.url || state.mapping?.sourceUrl || "") && !!operacja.skipSheetOutbox === zKolejki;
+      && operacja.createdPageLoadId === PAGE_LOAD_ID && operacja.tabId === state.tabId
+      && operacja.operationScopeKey === kluczClaimuBiezacegoFormularza()
+      && operacja.sourceUrl === (state.source?.url || state.mapping?.sourceUrl || "");
   }
 
   async function zwolnijOczekujacaOperacje() {
@@ -1902,7 +1920,7 @@
     return true;
   }
 
-  async function sprawdzBrakOczekujacejOperacji(zKolejki = false) {
+  async function sprawdzBrakOczekujacejOperacji() {
     if (state.trwaWypelnianieOperacji) return false;
     if (czyTrwaZapis()) {
       toast("Trwa zapis Eventis. Poczekaj na jego wynik.");
@@ -1911,9 +1929,9 @@
     const { pendingOperations = {} } = await storageGet(["pendingOperations"]);
     const operacja = NARZEDZIA_KOLEJKI.znajdzOperacjeDlaStrony(pendingOperations,state.organization,state.eventisId,state.eventisTitle,state.tabId);
     state.pendingOperation=operacja;
-    if (operacja && czyMoznaKontynuowacOperacje(operacja,zKolejki)) return true;
+    if (czyMoznaKontynuowacOperacje(operacja)) return true;
     // Zamiast trwałej blokady: rozliczenie wcześniejszych prób odczytem zapisu; blokada tylko przy równoległej pracy.
-    if (MODE === "edit") return przygotujStroneDoOperacji(zKolejki);
+    if (MODE === "edit") return przygotujStroneDoOperacji();
     if (!operacja || operacja.createdPageLoadId !== PAGE_LOAD_ID) return true;
     render();
     toast("Poprzednia próba w tym formularzu wymaga sprawdzenia. Użyj „Anuluj próbę / Odblokuj i sprawdź”.");
@@ -1922,21 +1940,22 @@
 
   let obserwatorZapisu = null;
   let licznikZapisu = null;
-  let komunikatPrzedZapisem = null;
-  let tekstPrzedZapisem = null;
+  let komunikatyPrzedZapisem = new Map();
+  let oznaczenieRecznegoZapisu = null;
   let trwaRozstrzyganieZapisu = false;
 
-  function znajdzKomunikatZapisu() {
+  function odczytajKomunikatyZapisu() {
+    const widoczny = element => !element.closest("#esync-root") && element.getClientRects().length;
+    const trescSukcesu = element => /^dane wydarzenia zaktualizowane\.?$/i.test((element.textContent || "").trim());
+    const opis = (element,rodzaj) => ({rodzaj,tekst:element.textContent.trim().slice(0,400),element,
+      selektor:element.id ? `#${element.id}` : element.className || element.tagName});
     const komunikaty = $$('div, p, li, span, strong, [role="alert"]')
-      .filter(element=>!element.closest("#esync-root") && element.getClientRects().length);
-    const sukces = komunikaty.find(element=>/^dane wydarzenia zaktualizowane\.?$/i.test((element.textContent || "").trim())
-      && !Array.from(element.children).some(dziecko=>/^dane wydarzenia zaktualizowane\.?$/i.test((dziecko.textContent || "").trim())));
-    if (sukces) return {rodzaj:"SUCCESS",tekst:sukces.textContent.trim(),element:sukces,selektor:sukces.id ? `#${sukces.id}` : sukces.className || sukces.tagName};
+      .filter(element => widoczny(element) && trescSukcesu(element) && !Array.from(element.children).some(trescSukcesu))
+      .map(element => opis(element,"SUCCESS"));
     const bledy = $$('.alert-danger,.alert-error,[role="alert"],.invalid-feedback,.validation-error,.error-message')
-      .filter(element=>!element.closest("#esync-root") && element.getClientRects().length);
-    const blad = bledy.find(element=>/błąd|blad|wymagane|wymagany|nie udało się|nie mozna|nie można|nieprawidłow|uzupełnij|uzupelnij/i.test(element.textContent || ""));
-    return blad ? {rodzaj:"EXPLICIT_ERROR",tekst:blad.textContent.trim().slice(0,400),element:blad,
-      selektor:blad.id ? `#${blad.id}` : blad.className || blad.tagName} : null;
+      .filter(element => widoczny(element) && /błąd|blad|wymagane|wymagany|nie udało się|nie mozna|nie można|nieprawidłow|uzupełnij|uzupelnij/i.test(element.textContent || ""))
+      .map(element => opis(element,"EXPLICIT_ERROR"));
+    return [...komunikaty,...bledy];
   }
 
   function zakonczObserwacjeZapisu() {
@@ -1954,44 +1973,60 @@
 
   async function sprawdzWynikZapisu() {
     if (state.zapis?.saveState !== "WAITING_FOR_EVENTIS" || trwaRozstrzyganieZapisu) return;
-    const komunikat = znajdzKomunikatZapisu();
-    const aktualnyKomunikat = komunikat?.element === komunikatPrzedZapisem && komunikat.tekst === tekstPrzedZapisem ? null : komunikat;
+    const aktualnyKomunikat = odczytajKomunikatyZapisu().find(komunikat => komunikatyPrzedZapisem.get(komunikat.element) !== komunikat.tekst);
     const nowyStan = NARZEDZIA_OPERACJI.rozstrzygnijStanZapisu(state.zapis,aktualnyKomunikat);
     if (nowyStan === state.zapis) return;
     trwaRozstrzyganieZapisu = true;
     state.zapis = nowyStan;
     zakonczObserwacjeZapisu();
     try {
+      await oznaczenieRecznegoZapisu;
+      oznaczenieRecznegoZapisu = null;
       diagnostykaZapisu({successSelectorMatched:aktualnyKomunikat?.rodzaj === "SUCCESS" ? aktualnyKomunikat.selektor : null,
         errorSelectorMatched:aktualnyKomunikat?.rodzaj === "EXPLICIT_ERROR" ? aktualnyKomunikat.selektor : null});
       if (nowyStan.saveState === "SUCCESS") {
         await confirmPendingSaved("AUTO_SUCCESS_MARKER");
         sessionStorage.removeItem(KLUCZ_OCZEKUJACEGO_ZAPISU);
-        compareTerms();
-        render();
         const zamiarZamkniecia = sessionStorage.getItem(KLUCZ_ZAMKNIECIA_PO_ZAPISIE);
         if (zamiarZamkniecia) {
           sessionStorage.removeItem(KLUCZ_ZAMKNIECIA_PO_ZAPISIE);
           await chrome.runtime.sendMessage({type:"CLOSE_TAB"});
         }
       } else {
-        render();
+        if (nowyStan.saveState === "EXPLICIT_ERROR" && nowyStan.pendingSave?.pageLoadId === PAGE_LOAD_ID) {
+          sessionStorage.removeItem(KLUCZ_OCZEKUJACEGO_ZAPISU);
+          sessionStorage.removeItem(KLUCZ_ZAMKNIECIA_PO_ZAPISIE);
+          const operacja = state.pendingOperation;
+          if (operacja) {
+            const {pendingOperations = {}} = await storageGet(["pendingOperations"]);
+            const klucz = kluczStorageOperacji(operacja);
+            const aktualna = pendingOperations[klucz];
+            if (identyfikatorOperacji(aktualna) === identyfikatorOperacji(operacja) && aktualna.status === "SAVE_SUBMITTED") {
+              pendingOperations[klucz] = {...aktualna,status:"WAITING_FOR_SAVE",saveRequestedAt:null};
+              await storageSet({pendingOperations});
+              state.pendingOperation = pendingOperations[klucz];
+            }
+          }
+        }
         // Zapis zgłoszony na poprzedniej stronie (przekierowanie/reload): rozstrzygamy odczytem zapisanych terminów.
         if (nowyStan.saveState === "UNKNOWN" && nowyStan.pendingSave?.pageLoadId !== PAGE_LOAD_ID && MODE === "edit") {
           state.zapis = {saveState:"IDLE"};
           sessionStorage.removeItem(KLUCZ_OCZEKUJACEGO_ZAPISU);
-          await przygotujStroneDoOperacji(false).catch(blad => console.warn("Eventis Sync: rozliczenie po zapisie",blad));
-          render();
+          await przygotujStroneDoOperacji().catch(blad => console.warn("Eventis Sync: rozliczenie po zapisie",blad));
         }
       }
-    } finally { trwaRozstrzyganieZapisu = false; }
+    } finally {
+      trwaRozstrzyganieZapisu = false;
+      render();
+    }
   }
 
-  function rozpocznijObserwacjeZapisu(pominIstniejacy = true) {
+  function rozpocznijObserwacjeZapisu(odswiezPunktOdniesienia = true) {
     zakonczObserwacjeZapisu();
-    const poprzedniKomunikat = pominIstniejacy && state.zapis.pendingSave.pageLoadId === PAGE_LOAD_ID ? znajdzKomunikatZapisu() : null;
-    komunikatPrzedZapisem = poprzedniKomunikat?.element || null;
-    tekstPrzedZapisem = poprzedniKomunikat?.tekst || null;
+    if (odswiezPunktOdniesienia) {
+      const poprzednieKomunikaty = state.zapis.pendingSave.pageLoadId === PAGE_LOAD_ID ? odczytajKomunikatyZapisu() : [];
+      komunikatyPrzedZapisem = new Map(poprzednieKomunikaty.map(({element,tekst}) => [element,tekst]));
+    }
     obserwatorZapisu = new MutationObserver(()=>{sprawdzWynikZapisu().catch(console.error);});
     obserwatorZapisu.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:["class","style","hidden"]});
     const pozostalo = Math.max(0,NARZEDZIA_OPERACJI.CZAS_OCZEKIWANIA_ZAPISU - (Date.now() - state.zapis.submitStartedAt));
@@ -2025,9 +2060,8 @@
   async function inspectPendingAfterReload() {
     if (!state.pendingOperation || state.pendingOperation.createdPageLoadId === PAGE_LOAD_ID) return;
     if (state.zapis?.saveState === "WAITING_FOR_EVENTIS") return;
-    const existingKeys = new Set(getExistingTerms().map(existingKey));
-    const allExist = terminyOperacji(state.pendingOperation).every(t=>existingKeys.has(existingKey(t)));
-    if (!allExist) return;
+    const zapisane = getExistingTerms().filter(termin => rozpoznajStanWiersza(termin.row) === "EXISTING_SAVED_TERM");
+    if (!terminyOperacji(state.pendingOperation).every(termin => terminZapisanyZgodnie(termin,zapisane))) return;
     state.pendingLooksSaved = true;
   }
 
@@ -2054,20 +2088,18 @@
       : op.eventisIdResolved || eventisIdPoczatkowy || state.eventisId;
     op.eventisIdResolved = docelowyEventisId;
     const docelowyTytulEventis = getEventisTitle() || op.eventisTitleAtStart || op.eventisTitle;
-    if (!op.skipSheetOutbox) {
-      for (const term of terminyOperacji(op)) {
-        const idem = `${op.organization}|${docelowyEventisId}|${term.start}|${normalize(term.city)}|${op.operator}`;
-        if (!sheetOutbox.some(x=>x.idempotencyKey===idem && x.status!=="CANCELLED")) {
-          sheetOutbox.push({id:crypto.randomUUID(),idempotencyKey:idem,status:"PENDING_SHEET_MAPPING",createdAt:new Date().toISOString(),operator:op.operator,organization:op.organization,eventisId:docelowyEventisId,eventisTitle:docelowyTytulEventis,term:przygotujTerminDoKolejki(term),sourceUrl:op.sourceUrl});
-        }
-      }
-    }
     const widoczneTerminy = getExistingTerms();
     const oczekiwaneTerminy = terminyOperacji(op);
+    const potwierdzoneTerminy = oczekiwaneTerminy.filter(termin => terminZapisanyZgodnie(termin,widoczneTerminy));
+    for (const {skipSheetOutbox, ...termin} of potwierdzoneTerminy.filter(termin => !(termin.skipSheetOutbox ?? op.skipSheetOutbox))) {
+      const idem = `${op.organization}|${docelowyEventisId}|${termin.start}|${normalize(termin.city)}|${op.operator}`;
+      if (!sheetOutbox.some(x=>x.idempotencyKey===idem && x.status!=="CANCELLED")) {
+        sheetOutbox.push({id:crypto.randomUUID(),idempotencyKey:idem,status:"PENDING_SHEET_MAPPING",createdAt:new Date().toISOString(),operator:op.operator,organization:op.organization,eventisId:docelowyEventisId,eventisTitle:docelowyTytulEventis,term:przygotujTerminDoKolejki(termin),sourceUrl:op.sourceUrl});
+      }
+    }
     const potwierdzoneId = (op.queueItemIds || []).filter(id => {
       const element = eventisImportQueue.find(wpis => wpis.id === id && wpis.organization === op.organization);
-      return element && oczekiwaneTerminy.some(termin => NARZEDZIA_KOLEJKI.dopasujElementKolejkiDoTerminow(element,[termin]).length
-        && widoczneTerminy.some(widoczny => existingKey(widoczny) === existingKey(termin)));
+      return element && potwierdzoneTerminy.some(termin => NARZEDZIA_KOLEJKI.dopasujElementKolejkiDoTerminow(element,[termin]).length);
     });
     const zaktualizowanaKolejka = NARZEDZIA_KOLEJKI.rozliczElementyOperacji(
       NARZEDZIA_KOLEJKI.rozliczElementyOperacji(eventisImportQueue,{...op,queueItemIds:potwierdzoneId},NARZEDZIA_KOLEJKI.STATUSY_KOLEJKI_EVENTIS.ZAKONCZONE),
@@ -2194,14 +2226,10 @@
   async function reconcileBiezacejKolejki() {
     if (MODE !== "edit" || !state.sourceTerms.length || state.formularzZmieniony || state.pendingOperation || state.trwaWprowadzanieKolejki) return;
     const istniejące = new Set((state.zapisaneTerminyEventis || []).map(existingKey));
-    const potwierdzoneId = new Set(state.eventisImportQueue.filter(element =>
-      element.organization === state.organization
-      && element.normalizedTitle === normalize(state.eventisTitle)
-      && element.recordStatus === "CONFIRMED"
-      && !state.pendingOperation?.queueItemIds?.includes(element.id)
-      && NARZEDZIA_KOLEJKI.dopasujElementKolejkiDoTerminow(element,state.sourceTerms.filter(czyTerminPotwierdzony))
-        .some(termin => istniejące.has(existingKey(termin)))
-    ).map(element => element.id));
+    const potwierdzoneId = new Set(dopasowaniaKolejkiDoBiezacegoTytulu()
+      .filter(({element,terminy}) => element.recordStatus === "CONFIRMED"
+        && terminy.length === 1 && czyTerminPotwierdzony(terminy[0]) && istniejące.has(existingKey(terminy[0])))
+      .map(({element}) => element.id));
     if (!potwierdzoneId.size) return;
     await zaktualizujBiezacaKolejke(kolejka => NARZEDZIA_KOLEJKI.reconcileQueueState(kolejka,{},potwierdzoneId));
     render();
@@ -2209,11 +2237,13 @@
 
   function dopasowaniaKolejkiDoBiezacegoTytulu(wszystkieStatusy = false) {
     if (state.weryfikacjaOtwartejKarty && normalize(state.weryfikacjaOtwartejKarty.eventTitle || state.weryfikacjaOtwartejKarty.task?.sourceTitle) !== normalize(state.eventisTitle)) return [];
+    const tytulZrodla = state.mappingVerifiedThisSession && state.source?.title ? normalize(state.source.title) : "";
     const elementy = state.weryfikacjaOtwartejKarty
       ? NARZEDZIA_KOLEJKI.przypiszElementyDoZadania(state.eventisImportQueue,
         {...state.weryfikacjaOtwartejKarty.task,status:state.weryfikacjaOtwartejKarty.status},state.organization,true)
       : NARZEDZIA_KOLEJKI.filtrujKolejkeOrganizacji(state.eventisImportQueue,state.organization)
         .filter(element => String(element.normalizedTitle || "") === normalize(state.eventisTitle)
+          || (tytulZrodla && element.normalizedTitle === tytulZrodla)
           || ((state.przypisaneRecznieBiezacejKarty || []).includes(element.id)
             && NARZEDZIA_WYSZUKIWANIA.ocenTytulEventis(element.title,state.eventisTitle) >= NARZEDZIA_LISTY.PROG_DOPASOWANIA));
     return elementy
@@ -2227,14 +2257,16 @@
           terminy = [state.mappingVerifiedThisSession ? {...terminy[0],price:zweryfikowany.price} : zweryfikowany];
         }
         const konflikt = elementy.some(inny => inny.recordStatus === "DECONFIRMED"
+          && ["PENDING","ERROR","NEEDS_ATTENTION","WAITING_FOR_SAVE"].includes(inny.status)
           && NARZEDZIA_TERMINOW.kluczZgodnegoTerminu(inny) === NARZEDZIA_TERMINOW.kluczZgodnegoTerminu(element));
         return {element,similarity:titleSimilarity(state.eventisTitle,element.title),terminy:konflikt ? [] : terminy};
       });
   }
 
-  function gotoweDopasowaniaKolejki() {
+  function gotoweDopasowaniaKolejki(zPonowieniami = false) {
     return NARZEDZIA_KOLEJKI.rozdzielDopasowaniaKolejki(dopasowaniaKolejkiDoBiezacegoTytulu()
-      .filter(dopasowanie => dopasowanie.element.status === "PENDING" && !powodBlokadyKolejki(dopasowanie))).jednoznaczne;
+      .filter(dopasowanie => (zPonowieniami || dopasowanie.element.status === "PENDING") && !powodBlokadyKolejki(dopasowanie))
+      .sort((pierwsze,drugie) => Number(drugie.element.status === "PENDING") - Number(pierwsze.element.status === "PENDING"))).jednoznaczne;
   }
 
   function powodBlokadyKolejki(dopasowanie) {
@@ -2261,7 +2293,7 @@
   }
 
   function obsluzKlikniecieKolejki() {
-    const identyfikatory = gotoweDopasowaniaKolejki().filter(czyTerminKolejkiNiepotwierdzonyNaZrodle).map(dopasowanie => dopasowanie.element.id);
+    const identyfikatory = gotoweDopasowaniaKolejki().map(dopasowanie => dopasowanie.element.id);
     if (!identyfikatory.length) return;
     wprowadzTerminyZKolejki(identyfikatory).catch(blad => toast(blad.message));
   }
@@ -2275,7 +2307,7 @@
     } catch { return false; }
   }
 
-  async function wprowadzTerminyZKolejki(identyfikatoryDozwolone = null) {
+  async function wprowadzTerminyZKolejki(identyfikatoryDozwolone = null, pojedynczy = false) {
     if (identyfikatoryDozwolone !== null && !Array.isArray(identyfikatoryDozwolone)) return toast("Nieprawidłowa lista identyfikatorów kolejki.");
     if (state.trwaWprowadzanieKolejki || state.trwaDodawanieZrodla || state.trwaRozpoznawanieNatywne) return;
     const organizator = wykryjOrganizatora();
@@ -2287,20 +2319,24 @@
       && tytul === normalize(state.eventisTitle) && adresZrodla === (state.source?.url || "");
     if (!aktualnyKontekst()) return toast("Tytuł lub źródło szkolenia zmieniły się. Odśwież analizę kolejki.");
     state.trwaWprowadzanieKolejki = true;
+    if (pojedynczy) state.wprowadzanyTermin = identyfikatoryDozwolone[0];
     render();
     try {
-    if (!await sprawdzBrakOczekujacejOperacji(true)) return;
+    if (!await sprawdzBrakOczekujacejOperacji()) return;
     await odswiezKolejke();
     if (!aktualnyKontekst()) return toast("Tytuł lub źródło szkolenia zmieniły się. Odśwież analizę kolejki.");
     const dozwolone = identyfikatoryDozwolone ? new Set(identyfikatoryDozwolone) : null;
     const dopasowania=dopasowaniaKolejkiDoBiezacegoTytulu().filter(dopasowanie =>
-      dopasowanie.element.status === "PENDING" &&
+      (dopasowanie.element.status === "PENDING" || (pojedynczy && dozwolone.has(dopasowanie.element.id))) &&
       dopasowanie.element.recordStatus === "CONFIRMED"
-      && (!dozwolone || dozwolone.has(dopasowanie.element.id))
       && (state.mappingVerifiedThisSession || dopasowanie.terminy[0]?.brakNaZrodle)
-    );
-    const {jednoznaczne,nierozwiazane,duplikatyTerminow}=NARZEDZIA_KOLEJKI.rozdzielDopasowaniaKolejki(dopasowania.map(dopasowanie => ({...dopasowanie,
+    ).sort((pierwsze,drugie) => Number(drugie.element.status === "PENDING") - Number(pierwsze.element.status === "PENDING"));
+    const podzial = NARZEDZIA_KOLEJKI.rozdzielDopasowaniaKolejki(dopasowania.map(dopasowanie => ({...dopasowanie,
       terminy:powodBlokadyKolejki(dopasowanie) ? [] : dopasowanie.terminy})));
+    const wybrane = wpisy => wpisy.filter(({element}) => !dozwolone || dozwolone.has(element.id));
+    const jednoznaczne = wybrane(podzial.jednoznaczne);
+    const nierozwiazane = wybrane(podzial.nierozwiazane);
+    const duplikatyTerminow = wybrane(podzial.duplikatyTerminow);
     if (nierozwiazane.length || duplikatyTerminow.length) {
       await zaktualizujBiezacaKolejke(kolejka => kolejka.map(element => {
         const dopasowanie=nierozwiazane.find(kandydat=>kandydat.element.id===element.id);
@@ -2391,9 +2427,9 @@
       toast(`Przygotowano terminów: ${powiazanie.terms.length}.${liczbaProblemow ? ` Pozycje wymagające sprawdzenia: ${liczbaProblemow}.` : ""} Zapisz Eventis ręcznie po kontroli.`);
     } catch (blad) {
       if (planOperacji) await zwolnijNiepotwierdzonyClaim(planOperacji);
-      state.status="ERROR"; state.lastError=blad.message; render();
+      state.status="ERROR"; state.lastError=blad.message; toast(blad.message);
     }
-    } finally { state.trwaWprowadzanieKolejki = false; render(); }
+    } finally { state.trwaWprowadzanieKolejki = false; state.wprowadzanyTermin = null; render(); }
   }
 
   function unikalneTerminy(termy) {
@@ -2810,23 +2846,29 @@
     }
   }
 
-  async function onAddMissing() {
+  async function onAddMissing(kluczTerminu = null) {
     if (state.trwaDodawanieZrodla || state.trwaWprowadzanieKolejki || state.trwaRozpoznawanieNatywne) return;
     state.trwaDodawanieZrodla = true;
+    state.wprowadzanyTermin = kluczTerminu;
+    render();
+    let planOperacji = null;
+    let wybraneTerminy = [];
     try {
     if (!state.mappingVerifiedThisSession) return toast("Najpierw potwierdź zgodność zapamiętanego/wybranego linku z ogłoszeniem Eventis.");
     if (!await sprawdzBrakOczekujacejOperacji()) return;
+    await odswiezKolejke();
     compareTerms();
-    const potwierdzoneZrodlem = state.missingTerms.filter(termin => ((termin.confirmedOnSemper ?? termin.confirmed) || termin.confirmedManually) && !termin.confirmationConflict);
+    const potwierdzoneZrodlem = state.missingTerms.filter(czyMoznaUzupelnicZeZrodla)
+      .filter(termin => kluczTerminu == null || existingKey(termin) === kluczTerminu);
     if (!potwierdzoneZrodlem.length) return toast("Brak brakujących terminów potwierdzonych na stronie źródłowej.");
     try {
-      const chosen=[...potwierdzoneZrodlem];
+      const chosen=wybraneTerminy=potwierdzoneZrodlem;
       const organizacja = state.organization;
       const ogloszenie = state.eventisId;
       const tytul = getEventisTitle();
       const zrodlo = state.source;
       const czyAktualny = () => state.organization === organizacja && state.eventisId === ogloszenie && getEventisTitle() === tytul && state.source === zrodlo;
-      const planOperacji=utworzPlanOperacji(chosen);
+      planOperacji=utworzPlanOperacji(chosen);
       const wykonanie=await NARZEDZIA_OPERACJI.wykonajPoUzyskaniuClaimu(
         () => uzyskajClaimOperacji(planOperacji),
         async operacja => {
@@ -2850,8 +2892,13 @@
           } finally { state.trwaWypelnianieOperacji=false; }
         }
       );
-      if (!wykonanie.ok) throw new Error(komunikatOdmowyOperacji(wykonanie));
+      if (!wykonanie.ok) {
+        planOperacji=null;
+        throw new Error(komunikatOdmowyOperacji(wykonanie));
+      }
       const wynikWprowadzenia=wykonanie.wynik;
+      for (const termin of wynikWprowadzenia.dodane) state.bledyWprowadzania.delete(kluczBleduTerminu(termin));
+      for (const {termin,komunikat} of wynikWprowadzenia.bledy) state.bledyWprowadzania.set(kluczBleduTerminu(termin),komunikat);
       if (!wynikWprowadzenia.dodane.length) {
         await zwolnijNiepotwierdzonyClaim(planOperacji);
         natywneDodawanie.komunikat = wynikWprowadzenia.bledy[0]?.komunikat || "Żaden termin nie został dodany do formularza.";
@@ -2864,8 +2911,21 @@
       render();
       natywneDodawanie.komunikat = wynikWprowadzenia.bledy.length ? `Operacja częściowa: dodano ${wynikWprowadzenia.dodane.length}. ${wynikWprowadzenia.bledy[0].komunikat}` : `Wprowadzono ${wynikWprowadzenia.dodane.length} terminów. Sprawdź formularz i zapisz ręcznie.`;
       toast(natywneDodawanie.komunikat);
-    }catch(e){state.status="ERROR";state.lastError=e.message;render();toast(e.message);}
-    } finally { state.trwaDodawanieZrodla = false; render(); }
+    } catch (blad) {
+      if (planOperacji) await zwolnijNiepotwierdzonyClaim(planOperacji);
+      for (const termin of wybraneTerminy) state.bledyWprowadzania.set(kluczBleduTerminu(termin),blad.message);
+      state.status="ERROR";state.lastError=blad.message;toast(blad.message);
+    }
+    } finally { state.trwaDodawanieZrodla = false; state.wprowadzanyTermin = null; render(); }
+  }
+
+  function czyMoznaUzupelnicZeZrodla(termin) {
+    return !termin.zKolejki && !termin.confirmationConflict
+      && ((termin.confirmedOnSemper ?? termin.confirmed) || termin.confirmedManually);
+  }
+
+  function kluczBleduTerminu(termin) {
+    return `${state.organization}|${state.eventisId}|${state.source?.url}|${existingKey(termin)}`;
   }
 
   async function switchOrganization(org) {
@@ -2906,7 +2966,14 @@
     },350);
   }
 
-  function renderTerm(t, status) {
+  function renderujAkcjeTerminu(identyfikator, zKolejki, blad = "") {
+    const trwa = state.wprowadzanyTermin === identyfikator;
+    const tekst = trwa ? "Wprowadzanie…" : blad ? "Ponów próbę" : zKolejki ? "TERMIN Z KOLEJKI" : "Wprowadź termin";
+    const niedostepny = state.trwaWprowadzanieKolejki || state.trwaDodawanieZrodla || state.trwaRozpoznawanieNatywne || czyTrwaZapis();
+    return `<div class="esync-akcja-wprowadzenia"><button type="button" class="esync-btn ${zKolejki ? "esync-przycisk-kolejki purple" : "good"}" ${zKolejki ? "data-wprowadz-z-kolejki" : "data-wprowadz-ze-zrodla"}="${esc(identyfikator)}" aria-busy="${trwa}" ${niedostepny ? "disabled" : ""}>${tekst}</button>${blad ? `<div class="esync-small esync-blad-wprowadzenia">${esc(blad)}</div>` : ""}</div>`;
+  }
+
+  function renderTerm(t, status, kolejka = null) {
     const kluczTerminu=termKey(t);
     const potwierdzonyRecznie=!t.confirmed&&state.reczniePotwierdzoneTerminy.has(kluczTerminu);
     const potwierdzonyKolejka = t.confirmedByQueue && !t.confirmedOnSemper;
@@ -2914,12 +2981,19 @@
     const potwierdzonyZrodlem = t.confirmedOnSemper ?? t.confirmed;
     const etykietaZrodla = `<span class="esync-badge ${potwierdzonyZrodlem ? 'esync-zrodlo-potwierdzone' : 'esync-zrodlo-niepotwierdzone'}">${esc(state.organization)} - ${brakNaZrodle ? 'brak terminu' : potwierdzonyZrodlem ? 'potwierdzony' : 'niepotwierdzony'}</span>`;
     const klasaObecnosci = status === "exists" ? "esync-termin-obecny" : "esync-termin-brakujacy";
-    const etykietaEventis = `<span class="esync-badge ${status === "exists" ? 'green' : status === "waiting" ? 'yellow' : 'gray'}">EVENTIS: ${status === "exists" ? 'termin istnieje' : status === "waiting" ? 'w formularzu — zapis niepotwierdzony' : 'brak terminu'}</span>`;
+    const etykietaEventis = `<span class="esync-badge ${status === "exists" ? 'green' : status === "waiting" ? 'yellow' : 'gray'}">${status === "exists" ? 'Dodany w Eventis' : status === "waiting" ? 'Wprowadzono do formularza' : 'EVENTIS: brak terminu'}</span>`;
     const stylPrzelacznika=potwierdzonyRecznie?'border-color:#599b6e;background:#ecfdf3;color:#166534':'border-color:#e7a568;background:#fff1e3;color:#99511b';
-    const przelacznik=!t.confirmed&&!potwierdzonyKolejka?`<button type="button" class="esync-potwierdz-termin" data-reczne-potwierdzenie="${esc(kluczTerminu)}" title="${potwierdzonyRecznie?'Cofnij ręczne potwierdzenie':'Oznacz ten termin jako potwierdzony'}" style="${stylPrzelacznika}">${potwierdzonyRecznie?'RĘCZNIE ✓':'POTWIERDŹ TERMIN'}</button>`:"";
-    const daneTerminu=`${esc(t.start)}${t.end&&t.end!==t.start?` → ${esc(t.end)}`:""} · ${esc(t.city)}${t.price?` · ${esc(t.price)} zł`:""} · ${esc(t.durationDays||durationDays(t.start,t.end))} dni`;
+    const przelacznik=!potwierdzonyZrodlem&&!t.zKolejki&&!potwierdzonyKolejka?`<button type="button" class="esync-potwierdz-termin" data-reczne-potwierdzenie="${esc(kluczTerminu)}" title="${potwierdzonyRecznie?'Cofnij ręczne potwierdzenie':'Oznacz ten termin jako potwierdzony'}" style="${stylPrzelacznika}">${potwierdzonyRecznie?'RĘCZNIE ✓':'POTWIERDŹ TERMIN'}</button>`:"";
+    const liczbaDni = t.durationDays || durationDays(t.start,t.end);
+    const cena = t.price != null && t.price !== "" ? ` · ${esc(t.price)} zł` : "";
+    const daneTerminu=`${esc(t.start)}${t.end&&t.end!==t.start?` → ${esc(t.end)}`:""} · ${esc(t.city)}${cena} · ${esc(liczbaDni)} ${liczbaDni === 1 ? "dzień" : "dni"}`;
 
-    return `<div class="esync-term esync-porownanie-terminu ${klasaObecnosci} ${potwierdzonyKolejka ? 'esync-termin-kolejki-niepotwierdzony' : ''} ${brakNaZrodle ? 'esync-termin-kolejki-brak-na-zrodle' : ''}"><div><div class="esync-term-main">${daneTerminu}</div><div class="esync-term-sub">${brakNaZrodle ? 'Termin wskazany w kolejce; brak na stronie źródłowej' : potwierdzonyKolejka?`Termin potwierdzony przez kolejkę. ${esc(state.organization)} nie oznacza go jeszcze jako potwierdzonego.`:potwierdzonyRecznie?"potwierdzony ręcznie":""}</div>${t.confirmationConflict?'<div class="esync-danger">⚠ Konflikt: kolejka odpotwierdza termin — wymaga uwagi.</div>':''}</div><div>${etykietaZrodla}${etykietaEventis}${potwierdzonyKolejka?'<span class="esync-badge purple">POTW. Z KOLEJKI</span>':''}${przelacznik}</div></div>`;
+    let akcja = "";
+    if (status === "missing") {
+      if (kolejka && !t.confirmationConflict) akcja = renderujAkcjeTerminu(kolejka.id,true,kolejka.status === "PENDING" ? "" : kolejka.errorMessage || "Sprawdź wynik poprzedniej próby.");
+      else if (state.mappingVerifiedThisSession && czyMoznaUzupelnicZeZrodla(t)) akcja = renderujAkcjeTerminu(existingKey(t),false,state.bledyWprowadzania.get(kluczBleduTerminu(t)));
+    }
+    return `<div class="esync-term esync-porownanie-terminu ${klasaObecnosci} ${potwierdzonyKolejka ? 'esync-termin-kolejki-niepotwierdzony' : ''} ${brakNaZrodle ? 'esync-termin-kolejki-brak-na-zrodle' : ''}"><div><div class="esync-term-main">${daneTerminu}</div><div class="esync-term-sub">${brakNaZrodle ? 'Termin wskazany w kolejce; brak na stronie źródłowej' : potwierdzonyKolejka?`Termin potwierdzony przez kolejkę. ${esc(state.organization)} nie oznacza go jeszcze jako potwierdzonego.`:potwierdzonyRecznie?"potwierdzony ręcznie":""}</div>${t.confirmationConflict?'<div class="esync-danger">⚠ Konflikt: kolejka odpotwierdza termin — wymaga uwagi.</div>':''}</div><div>${etykietaZrodla}${etykietaEventis}${potwierdzonyKolejka?'<span class="esync-badge purple">POTW. Z KOLEJKI</span>':''}${przelacznik}</div>${akcja}</div>`;
   }
 
   function przelaczRecznePotwierdzenie(kluczTerminu) {
@@ -2998,17 +3072,18 @@
 
   function renderTermsCard() {
     if(!state.source) return "";
-    compareTerms();
-    const confirmed=state.sourceTerms.filter(czyTerminPotwierdzony);
+    const potwierdzoneNaZrodle = state.sourceTerms.filter(termin => termin.confirmedOnSemper ?? termin.confirmed).length;
+    const zapisane = state.zapisaneTerminyEventis.length;
+    const kolejkaWedlugTerminu = new Map(gotoweDopasowaniaKolejki(true).map(({element,terminy}) => [existingKey(terminy[0]),element]));
     const statusTerminu = termin => (state.zapisaneTerminyEventis || []).some(wpis => existingKey(wpis) === existingKey(termin)) ? "exists"
       : state.existingTerms.some(wpis => existingKey(wpis) === existingKey(termin)) ? "waiting" : czyTerminPotwierdzony(termin) ? "missing" : "unconfirmed";
     return `<div class="esync-card">
       <div class="esync-section-title"><span>Porównanie terminów</span><button id="esync-refresh" class="esync-btn" style="min-height:25px;padding:3px 6px">Sprawdź ponownie</button></div>
       ${state.scalenieKolejki?.unmatchedQueueTerms.length?`<div class="esync-problem-zrodla">Nie znaleziono konkretnego terminu na ${esc(state.organization)}. Dane kolejki możesz sprawdzić i uzupełnić w formularzu.</div>`:''}
       ${state.scalenieKolejki?.terms.some(termin => termin.confirmationConflict)?'<div class="esync-danger">⚠ Konflikt potwierdzenia SEMPER/kolejki i odpotwierdzenia w kolejce — wymaga uwagi. Terminy Eventis nie są usuwane.</div>':''}
-      <div class="esync-kpi"><div class="${confirmed.length ? "" : "pusty"}"><b>${confirmed.length}</b><span>potwierdzone</span></div><div class="${state.existingTerms.length ? "" : "pusty"}"><b>${state.existingTerms.length}</b><span>Eventis</span></div><div class="${state.missingTerms.length ? "" : "pusty"}"><b>${state.missingTerms.length}</b><span>brakujące</span></div></div>
-      ${state.sourceTerms.map(termin=>renderTerm(termin,statusTerminu(termin))).join("")}
-      ${(state.scalenieKolejki?.unmatchedQueueTerms || []).filter((termin,indeks,terminy) => terminy.findIndex(inny => termKey(inny) === termKey(termin)) === indeks).map(termin => renderTerm({...termin,confirmed:false,confirmedByQueue:true,confirmedOnSemper:false,brakNaZrodle:true},"missing")).join("")}
+      <div class="esync-kpi"><div class="${potwierdzoneNaZrodle ? "" : "pusty"}"><b>${potwierdzoneNaZrodle}</b><span>potwierdzone na źródle</span></div><div class="${zapisane ? "" : "pusty"}"><b>${zapisane}</b><span>Eventis</span></div><div class="${state.missingTerms.length ? "" : "pusty"}"><b>${state.missingTerms.length}</b><span>brakujące</span></div></div>
+      ${state.sourceTerms.map(termin=>renderTerm(termin,statusTerminu(termin),kolejkaWedlugTerminu.get(existingKey(termin)))).join("")}
+      ${(state.scalenieKolejki?.unmatchedQueueTerms || []).filter((termin,indeks,terminy) => terminy.findIndex(inny => termKey(inny) === termKey(termin)) === indeks).map(termin => renderTerm({...termin,confirmed:false,confirmedByQueue:true,confirmedOnSemper:false,brakNaZrodle:true},statusTerminu(termin))).join("")}
       ${state.status==="FORM_FILLED"?`<div class="esync-warning"><b>Formularz został uzupełniony.</b><br>Zweryfikuj go wizualnie i kliknij zapis w Eventis. Rozszerzenie nie zapisuje formularza automatycznie.</div>`:""}
     </div>`;
   }
@@ -3087,6 +3162,7 @@
   function renderujTerminyKolejkiFormularza() {
     const dopasowania = dopasowaniaKolejkiDoBiezacegoTytulu(true);
     const gotowe = gotoweDopasowaniaKolejki();
+    const doWprowadzenia = new Set(gotoweDopasowaniaKolejki(true).map(({element}) => element.id));
     const podsumowanie = NARZEDZIA_KOLEJKI.podsumujKolejke(dopasowania.map(wpis => wpis.element));
     const wiersze = dopasowania.map(dopasowanie => {
       const element = dopasowanie.element;
@@ -3100,12 +3176,15 @@
       const wFormularzu = getExistingTerms().some(wpis => termin ? existingKey(wpis) === existingKey(termin)
         : NARZEDZIA_KOLEJKI.dopasujElementKolejkiDoTerminow(element,[wpis]).length);
       const edycja = ["PENDING","ERROR","NEEDS_ATTENTION"].includes(element.status) && (!zrodlo || zrodlo.price == null || String(zrodlo.price).trim() === "" || !Number.isFinite(Number(zrodlo.price)) || Number(zrodlo.price) < 0);
+      const akcja = doWprowadzenia.has(element.id) && !istnieje && !wFormularzu && (!state.source || !zrodlo)
+        ? renderujAkcjeTerminu(element.id,true,element.status === "PENDING" ? "" : element.errorMessage || "Sprawdź wynik poprzedniej próby.") : "";
       return `<div class="esync-wiersz-kolejki" data-element-kolejki="${esc(element.id)}"><div class="esync-term-main">${esc(element.start || "Brak daty")} — ${esc(element.end || "Brak daty końcowej")} · ${esc(element.city || "Brak lokalizacji")} · ${element.participants == null ? "brak liczby uczestników" : esc(element.participants) + " osób"}</div>
         <div class="esync-row esync-wrap">${potwierdzonyKolejka && !potwierdzonyZrodlem ? '<span class="esync-badge purple">POTW. Z KOLEJKI</span>' : ''}<span class="esync-badge ${potwierdzonyZrodlem ? 'green' : state.source ? 'yellow' : 'gray'}">${esc(state.organization)}: ${!zrodlo ? state.source ? 'brak terminu na stronie źródłowej' : 'termin niezweryfikowany' : potwierdzonyZrodlem ? 'potwierdzony' : 'niepotwierdzony'}</span><span class="esync-badge ${potwierdzonyKolejka ? (potwierdzonyZrodlem ? 'green' : 'purple') : 'yellow'}">KOLEJKA: ${potwierdzonyKolejka ? 'potwierdzony' : 'odpotwierdzony'}</span><span class="esync-badge ${istnieje ? 'green' : wFormularzu ? 'yellow' : 'gray'}">EVENTIS: ${istnieje ? 'termin istnieje' : wFormularzu ? 'w formularzu — zapis niepotwierdzony' : 'brak terminu'}</span><span class="esync-badge ${status.klasa}" data-status-zapisu="${esc(element.status)}">ZAPIS: ${esc(status.etykieta)}</span></div>
         ${["PENDING","ERROR","NEEDS_ATTENTION"].includes(element.status) ? `<div class="esync-small">${gotowe.some(wpis => wpis.element.id === element.id) ? "🟢 Gotowy do dodania" : "🟠 Wymaga sprawdzenia: " + esc(powodBlokadyKolejki(dopasowanie) || element.errorMessage || "Ponów po sprawdzeniu rekordu lub konfliktu z innym terminem.")}</div>` : ""}
         ${element.errorMessage ? `<div class="esync-warning esync-small">${esc(element.errorMessage)}</div>` : ''}
         ${edycja && potwierdzonyKolejka ? `<details class="esync-dane-terminu"><summary>Sprawdź i uzupełnij dane terminu</summary><div class="esync-pola-terminu"><label>Data początkowa<input type="date" data-pole-terminu="start" value="${esc(element.start)}" ${element.start ? 'readonly' : ''}></label><label>Data końcowa<input type="date" data-pole-terminu="end" value="${esc(element.end)}" ${element.end ? 'readonly' : ''}></label><label>Lokalizacja<input data-pole-terminu="city" value="${esc(element.city)}" ${element.city ? 'readonly' : ''}></label><label>Cena netto (zł)<input type="number" min="0" step="0.01" data-pole-terminu="price" value="${esc(element.recznieZweryfikowanyTermin?.price ?? '')}"></label></div><label><input type="checkbox" data-zgoda-terminu> Sprawdziłem daty, lokalizację i cenę. Akceptuję użycie danych kolejki bez potwierdzenia na stronie źródłowej.</label><button type="button" class="esync-btn" data-zatwierdz-dane="${esc(element.id)}">Zatwierdź dane terminu</button></details>` : ''}
-        ${["ERROR","NEEDS_ATTENTION"].includes(element.status) ? `<button type="button" class="esync-btn" data-queue-retry="${esc(element.id)}">Ponów po sprawdzeniu</button>` : ''}</div>`;
+        ${akcja}
+        ${["ERROR","NEEDS_ATTENTION"].includes(element.status) && (!doWprowadzenia.has(element.id) || wFormularzu) && !istnieje ? `<button type="button" class="esync-btn" data-queue-retry="${esc(element.id)}">Ponów po sprawdzeniu</button>` : ''}</div>`;
     }).join("");
     const zapisane = dopasowania.filter(wpis => ["DONE","COMPLETED_EXISTING"].includes(wpis.element.status)).length;
     const oczekujace = gotowe.length;
@@ -3150,12 +3229,13 @@
   }
 
   function renderujPrzyciskKolejki(gotowe = gotoweDopasowaniaKolejki()) {
-    const liczba = gotowe.filter(czyTerminKolejkiNiepotwierdzonyNaZrodle).length;
+    const liczba = gotowe.length;
     const trwa = state.trwaWprowadzanieKolejki || state.trwaWypelnianieOperacji || state.trwaDodawanieZrodla || state.trwaRozpoznawanieNatywne;
     return `<button type="button" id="esync-add-queue-terms" class="esync-btn esync-przycisk-kolejki purple" aria-busy="${!!trwa}" ${!liczba || trwa || czyTrwaZapis() ? 'disabled' : ''}>${trwa ? 'Wprowadzanie terminów…' : `Wprowadź terminy z kolejki (${liczba})`}</button>`;
   }
 
   function render() {
+    compareTerms();
     let root=$("#esync-root");
     if(!root){root=document.createElement("aside");root.id="esync-root";document.body.appendChild(root);}
     const przewiniecie = $(".esync-body",root)?.scrollTop || 0;
@@ -3169,8 +3249,9 @@
     const liczbaPotwierdzonych=potwierdzoneZapisaneTerminy().length;
     const dopasowaniaKolejki=dopasowaniaKolejkiDoBiezacegoTytulu();
     const gotoweTerminyKolejki=gotoweDopasowaniaKolejki();
+    const brakujaceZeZrodla = state.missingTerms.filter(czyMoznaUzupelnicZeZrodla).length;
     const liczbaNiepotwierdzonychNaZrodle=gotoweTerminyKolejki.filter(czyTerminKolejkiNiepotwierdzonyNaZrodle).length;
-    root.innerHTML=`<div class="esync-head"><div class="esync-head-text"><span class="esync-znak" aria-hidden="true">E</span><div class="esync-head-title">Asystent Eventis</div><div class="esync-head-sub">v${VERSION} · operator ${esc(state.settings.operatorInitial||'K')} · outbox <span id="esync-outbox-count">0</span></div></div><div class="esync-head-actions"><button type="button" class="esync-icon-btn esync-przelacznik-organizatora" id="esync-org" role="switch" aria-checked="${state.organization==='IIST'}" aria-label="Źródło szkolenia: SEMPER lub IIST" title="Zmień źródło na ${state.organization==='SEMPER'?'IIST':'SEMPER'}"><span class="${state.organization==='SEMPER'?'esync-organizator-aktywny semper':''}">SEMPER</span><span class="${state.organization==='IIST'?'esync-organizator-aktywny iist':''}">IIST</span></button><button class="esync-icon-btn" id="esync-settings" title="Ustawienia">⚙</button><button class="esync-icon-btn esync-collapse" id="esync-collapse" aria-controls="esync-tresc" aria-expanded="${!root.classList.contains("esync-collapsed")}" aria-label="Zwiń lub rozwiń panel">${root.classList.contains("esync-collapsed") ? "+" : "−"}</button></div></div><div class="esync-body" id="esync-tresc">${renderKolejkaCard()}${renderujWeryfikacjeOtwartejKarty()}${renderujAkcjeZrodla()}${renderMappingCard()}${MODE === "add" ? '<div id="esync-kategorie"></div>' : ""}${renderTermsCard()}${renderPendingCard()}${renderujBiezaceOgloszenie()}<div class="esync-footer">TYLKO POTWIERDZONE</div></div><div class="esync-panel-action">${liczbaNiepotwierdzonychNaZrodle?`<div class="esync-alarm-kolejki" style="margin-top:0">POTW. Z KOLEJKI: ${liczbaNiepotwierdzonychNaZrodle} · ${esc(state.organization)} jeszcze nie oznacza potwierdzenia</div>`:''}${renderujPrzyciskKolejki(gotoweTerminyKolejki)}<button id="esync-add-missing" class="esync-btn good" ${!state.mappingVerifiedThisSession||!state.missingTerms.some(termin => ((termin.confirmedOnSemper ?? termin.confirmed) || termin.confirmedManually) && !termin.confirmationConflict)||state.trwaDodawanieZrodla||state.trwaWprowadzanieKolejki||state.trwaRozpoznawanieNatywne?'disabled':''}>Uzupełnij brakujące potwierdzone (${state.missingTerms.filter(termin => ((termin.confirmedOnSemper ?? termin.confirmed) || termin.confirmedManually) && !termin.confirmationConflict).length})</button><button id="esync-queue-existing" class="esync-btn" ${!state.mappingVerifiedThisSession||!liczbaPotwierdzonych?'disabled':''}>Zarejestruj potwierdzone, które już istnieją</button><button id="esync-panel-action" data-action="${zamknijKarte?'save-close':'save'}" class="esync-btn ${zamknijKarte?'primary':'good'}" ${(!zamknijKarte&&!state.formularzZmieniony)||state.pendingOperation?.status==='SAVE_SUBMITTED'?'disabled':''}>${zamknijKarte?'Zapisz i wróć do listy':'Zapisz kartę'}</button></div>`;
+    root.innerHTML=`<div class="esync-head"><div class="esync-head-text"><span class="esync-znak" aria-hidden="true">E</span><div class="esync-head-title">Asystent Eventis</div><div class="esync-head-sub">v${VERSION} · operator ${esc(state.settings.operatorInitial||'K')} · outbox <span id="esync-outbox-count">0</span></div></div><div class="esync-head-actions"><button type="button" class="esync-icon-btn esync-przelacznik-organizatora" id="esync-org" role="switch" aria-checked="${state.organization==='IIST'}" aria-label="Źródło szkolenia: SEMPER lub IIST" title="Zmień źródło na ${state.organization==='SEMPER'?'IIST':'SEMPER'}"><span class="${state.organization==='SEMPER'?'esync-organizator-aktywny semper':''}">SEMPER</span><span class="${state.organization==='IIST'?'esync-organizator-aktywny iist':''}">IIST</span></button><button class="esync-icon-btn" id="esync-settings" title="Ustawienia">⚙</button><button class="esync-icon-btn esync-collapse" id="esync-collapse" aria-controls="esync-tresc" aria-expanded="${!root.classList.contains("esync-collapsed")}" aria-label="Zwiń lub rozwiń panel">${root.classList.contains("esync-collapsed") ? "+" : "−"}</button></div></div><div class="esync-body" id="esync-tresc">${renderKolejkaCard()}${renderujWeryfikacjeOtwartejKarty()}${renderujAkcjeZrodla()}${renderMappingCard()}${MODE === "add" ? '<div id="esync-kategorie"></div>' : ""}${renderTermsCard()}${renderPendingCard()}${renderujBiezaceOgloszenie()}<div class="esync-footer">TYLKO POTWIERDZONE</div></div><div class="esync-panel-action">${liczbaNiepotwierdzonychNaZrodle?`<div class="esync-alarm-kolejki" style="margin-top:0">POTW. Z KOLEJKI: ${liczbaNiepotwierdzonychNaZrodle} · ${esc(state.organization)} jeszcze nie oznacza potwierdzenia</div>`:''}${renderujPrzyciskKolejki(gotoweTerminyKolejki)}<button id="esync-add-missing" class="esync-btn good" ${!state.mappingVerifiedThisSession||!brakujaceZeZrodla||czyTrwaZapis()||state.trwaDodawanieZrodla||state.trwaWprowadzanieKolejki||state.trwaRozpoznawanieNatywne?'disabled':''}>Uzupełnij brakujące potwierdzone (${brakujaceZeZrodla})</button><button id="esync-queue-existing" class="esync-btn" ${!state.mappingVerifiedThisSession||!liczbaPotwierdzonych?'disabled':''}>Zarejestruj potwierdzone, które już istnieją</button><button id="esync-panel-action" data-action="${zamknijKarte?'save-close':'save'}" class="esync-btn ${zamknijKarte?'primary':'good'}" ${(!zamknijKarte&&!state.formularzZmieniony)||state.pendingOperation?.status==='SAVE_SUBMITTED'?'disabled':''}>${zamknijKarte?'Zapisz i wróć do listy':'Zapisz kartę'}</button></div>`;
     $(".esync-head-title",root).textContent = "Asystent Eventis";
     $(".esync-head-sub",root).remove();
     const naglowek = $(".esync-head",root);
@@ -3282,10 +3363,18 @@
     $$('[data-reczne-potwierdzenie]',$("#esync-root")||document).forEach(przycisk=>przycisk.addEventListener("click",()=>przelaczRecznePotwierdzenie(przycisk.dataset.recznePotwierdzenie)));
     $("#esync-rozpoznaj-dodawanie")?.addEventListener("click",rozpoznajNatywneDodawanie);
     $$('[data-zatwierdz-dane]',$("#esync-root")||document).forEach(przycisk => przycisk.addEventListener("click",() => zatwierdzDaneTerminu(przycisk).catch(blad => toast(blad.message))));
-    $("#esync-add-missing")?.addEventListener("click",onAddMissing);
+    $("#esync-add-missing")?.addEventListener("click",() => onAddMissing().catch(blad => toast(blad.message)));
+    $$('[data-wprowadz-ze-zrodla]',$("#esync-root")||document).forEach(przycisk => przycisk.addEventListener("click",() => onAddMissing(przycisk.dataset.wprowadzZeZrodla).catch(blad => toast(blad.message))));
+    $$('[data-wprowadz-z-kolejki]',$("#esync-root")||document).forEach(przycisk => przycisk.addEventListener("click",() => wprowadzTerminyZKolejki([przycisk.dataset.wprowadzZKolejki],true).catch(blad => toast(blad.message))));
     $("#esync-queue-existing")?.addEventListener("click",queueExistingTerms);
     $("#esync-check-save")?.addEventListener("click",sprawdzPonownieZapis);
     $("#esync-confirm-save")?.addEventListener("click",async()=>{
+      if (state.pendingOperation) {
+        const zapisane = getExistingTerms().filter(termin => rozpoznajStanWiersza(termin.row) === "EXISTING_SAVED_TERM");
+        if (!terminyOperacji(state.pendingOperation).every(termin => terminZapisanyZgodnie(termin,zapisane))) {
+          return toast("Nie można potwierdzić zapisu na podstawie niezapisanych pól. Użyj „Sprawdź zapis (odśwież kartę)”.");
+        }
+      }
       zakonczObserwacjeZapisu();
       sessionStorage.removeItem(KLUCZ_OCZEKUJACEGO_ZAPISU);
       state.zapis = {saveState:"SUCCESS"};

@@ -597,7 +597,7 @@ test("obie ścieżki importu uzupełniają opisy przed potwierdzeniem operacji i
     const fragment = kod.slice(kod.indexOf(`  async function ${poczatek}`),kod.indexOf(`  ${koniec === "unikalneTerminy" ? "function" : "async function"} ${koniec}`));
     for (const awaria of [false,true]) {
       const czynnosci = [];
-      const stan = {organization:"SEMPER",eventisTitle:"Szkolenie",zapisaneTerminyEventis:[],mappingVerifiedThisSession:true,source:{opisy:{}},sourceTerms:[termin],missingTerms:[termin]};
+      const stan = {organization:"SEMPER",eventisTitle:"Szkolenie",zapisaneTerminyEventis:[],mappingVerifiedThisSession:true,source:{opisy:{}},sourceTerms:[termin],missingTerms:[termin],bledyWprowadzania:new Map()};
       const uruchom = vm.runInNewContext(`${fragment};${poczatek}`,{
         state:stan,natywneDodawanie:{komunikat:""},NARZEDZIA_KOLEJKI:require("../shared/kolejka-eventis"),NARZEDZIA_OPERACJI:require("../shared/operacje-eventis"),
         normalize:tekst=>tekst,getEventisTitle:()=>"Szkolenie",wykryjOrganizatora:()=>({organizator:"SEMPER"}),sprawdzBrakOczekujacejOperacji:async () => true,odswiezKolejke:async () => {},compareTerms() {},

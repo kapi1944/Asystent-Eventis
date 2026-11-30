@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Asystent Eventis",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "description": "Wspomaga bezpieczną synchronizację potwierdzonych terminów szkoleń SEMPER/IIST z ogłoszeniami Eventis.",
   "minimum_chrome_version": "120",
   "permissions": [

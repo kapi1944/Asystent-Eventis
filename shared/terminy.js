@@ -141,18 +141,20 @@
 
   function scalPotwierdzeniaKolejki(terminy = [], kolejka = [], reczneKlucze = new Set()) {
     const aktywne = kolejka.filter(element => !element.status || ["PENDING","ERROR","NEEDS_ATTENTION","WAITING_FOR_SAVE"].includes(element.status));
+    const kluczeKolejki = new Set(kolejka.map(kluczZgodnegoTerminu));
     const dopasowaneId = new Set();
     const wynik = usunDuplikatyTerminow(terminy).map(termin => {
       const klucz = kluczZgodnegoTerminu(termin);
       const kluczZrodla = kluczZgodnegoTerminu({...termin,start:termin.sourceStart || termin.start,end:termin.sourceEnd || termin.end});
       const dopasowania = aktywne.filter(element => kluczZgodnegoTerminu(element) === kluczZrodla);
+      const zKolejki = kluczeKolejki.has(kluczZrodla);
       dopasowania.forEach(element => dopasowaneId.add(element.id || element.queueItemId));
       const odpotwierdzony = dopasowania.some(element => (element.recordStatus || element.status) === "DECONFIRMED");
       const potwierdzenia = dopasowania.filter(element => (element.recordStatus || element.status) === "CONFIRMED");
       const confirmedOnSemper = Boolean(termin.confirmedOnSemper ?? termin.confirmed);
       const confirmedByQueue = !odpotwierdzony && potwierdzenia.length > 0;
       const confirmedManually = reczneKlucze.has(klucz);
-      return {...termin,canonicalTermKey:klucz,confirmedOnSemper,confirmedByQueue,confirmedManually,
+      return {...termin,canonicalTermKey:klucz,confirmedOnSemper,confirmedByQueue,confirmedManually,zKolejki,
         effectiveConfirmed:confirmedOnSemper || confirmedByQueue || confirmedManually,
         confirmationSource:confirmedOnSemper ? "semper" : confirmedByQueue ? "queue" : confirmedManually ? "manual" : null,
         queueItemId:dopasowania[0]?.id || dopasowania[0]?.queueItemId || null,

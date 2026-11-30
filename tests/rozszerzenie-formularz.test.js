@@ -123,9 +123,9 @@ test("Manifest V3: persistent context, źródło → kolejka → dynamiczny form
       return [styl.width,styl.height,styl.transformOrigin,styl.transitionDuration,styl.transform];
     });
     asercje.deepEqual(await odczytajIkone(),["20px","20px","10px 10px","0s","none"]);
+    await widok.waitForFunction(() => getComputedStyle(document.querySelector("#esync-kolejka-ogloszenia > summary")).outlineStyle === "solid");
     await widok.keyboard.press("Space");
     asercje.deepEqual(await odczytajIkone(),["20px","20px","10px 10px","0s","matrix(0, 1, -1, 0, 0, 0)"]);
-    asercje.equal(await naglowek.evaluate(element => getComputedStyle(element).outlineStyle),"solid");
     for (const szerokosc of [320,360,390,768,1024,1366,1920]) {
       await widok.setViewportSize({width:szerokosc,height:800});
       asercje.ok(await korzen.evaluate(element => {
@@ -133,7 +133,7 @@ test("Manifest V3: persistent context, źródło → kolejka → dynamiczny form
         return ramka.left >= 0 && ramka.right <= innerWidth && ramka.bottom <= innerHeight;
       }),`Panel mieści się przy ${szerokosc} px`);
       asercje.ok(await korzen.locator(".esync-body").evaluate(element => element.scrollWidth <= element.clientWidth),`Brak poziomego przewijania przy ${szerokosc} px`);
-      asercje.equal(await korzen.getByRole("button",{name:"Wprowadź terminy z kolejki (1)"}).isVisible(),true);
+      asercje.equal(await korzen.getByRole("button",{name:"Wprowadź terminy z kolejki (2)"}).isVisible(),true);
     }
     await naglowek.focus();
     await widok.keyboard.press("Enter");
@@ -164,7 +164,7 @@ test("Manifest V3: persistent context, źródło → kolejka → dynamiczny form
   await panel.addScriptTag({path:sciezki.join(rozszerzenie,"sidepanel.js")});
   await panel.locator('#esync-add-queue-terms:not([disabled])').waitFor();
   await sprawdzWidok(panel);
-  await panel.locator("#esync-add-queue-terms").click();
+  await panel.locator(".esync-porownanie-terminu").filter({hasText:"Kraków"}).getByRole("button",{name:"TERMIN Z KOLEJKI"}).click();
   await panel.waitForFunction(() => document.querySelectorAll('[data-status-zapisu="WAITING_FOR_SAVE"]').length === 1).catch(async blad => {
     throw new Error(blad.message + " " + JSON.stringify({ostatniaAkcja,komunikat:await panel.locator("#komunikat").textContent(),widocznosc:await strona.evaluate(()=>document.visibilityState)}));
   });

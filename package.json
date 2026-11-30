@@ -1,6 +1,6 @@
 {
   "name": "asystent-eventis",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "devDependencies": {
     "playwright": "1.62.1"
